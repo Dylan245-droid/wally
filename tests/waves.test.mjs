@@ -13,12 +13,12 @@ import { fileURLToPath } from "node:url";
 import { decodeTransfer, FRAME_META_ACK, FRAME_DONE } from "../shared/frames.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const webDir = join(__dirname, "..", "web");
+const wasmDir = join(__dirname, "..", "pkg");
 
 // Load the codec once.
-const wasmBytes = readFileSync(join(webDir, "pkg", "orbit_wasm_bg.wasm"));
+const wasmBytes = readFileSync(join(wasmDir, "orbit_wasm_bg.wasm"));
 const { default: init } = await import(
-  `file://${join(webDir, "pkg", "orbit_wasm.js").replace(/\\/g, "/")}`
+  `file://${join(wasmDir, "orbit_wasm.js").replace(/\\/g, "/")}`
 );
 await init({ module_or_path: wasmBytes });
 
