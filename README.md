@@ -38,6 +38,8 @@ The browser also attempts a second connection to the same host on UDP 4444. Thes
 
 The v2 framing protocol has a per-transfer identifier and acknowledgements for META and DONE. WebTransport supports local cancellation and reads large input files one wave at a time. The receiver still assembles the full output in memory, and the codec runs on the main thread. Resume, remote cancellation and complete failure handling remain unfinished.
 
+The intended first supported platform is desktop Chrome, with a target of files up to 10 GB and recovery after browser or machine restarts. Those capabilities, as well as end-to-end encryption and peer authentication, are planned and have not yet been demonstrated.
+
 Rooms and metadata are not authenticated, and file contents are not end-to-end encrypted. A transfer identifier and a checksum are not security guarantees. Do not rely on the current implementation for confidential files or exposure to untrusted participants. See [PLAN-REALISATION.md](PLAN-REALISATION.md) for the work remaining and test limitations.
 
 ## Relay TLS modes (wally-server)

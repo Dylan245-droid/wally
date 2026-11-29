@@ -12,6 +12,17 @@ Le protocole v2 ajoute une enveloppe à identifiant de transfert, ainsi que des 
 
 Ces avancées ne clôturent aucun jalon : il manque notamment l'acquittement généralisé du contrôle, l'annulation distante et la reprise, l'authentification et les quotas des rooms, le chiffrement, les mesures par chemin, l'écriture progressive et le Worker WASM. Les tests en navigateur et l'évaluation de relais indépendants restent à réaliser.
 
+## Cible produit retenue
+
+- **Plateforme :** Google Chrome sur ordinateur en priorité. Les autres navigateurs et les appareils mobiles ne bloquent pas le premier jalon de disponibilité ; conserver le chemin WebRTC existant sans lui attribuer de garantie non testée.
+- **Capacité :** prendre en charge des fichiers jusqu'à 10 Go ; pour la validation, couvrir au moins 10 Gio (10 × 2³⁰ octets), seuil plus exigeant. C'est une cible, pas une capacité actuellement démontrée. Tester la place disque, la mémoire maximale, la réactivité et l'intégrité de bout en bout.
+- **Confidentialité :** viser le chiffrement authentifié de bout en bout et considérer le relais et la signalisation comme non fiables pour le contenu. Authentifier les participants et lier les clés, métadonnées et états du transfert ; prévoir une vérification des correspondants par un canal indépendant pour détecter une substitution. Chiffrer notamment le nom, la taille exacte et les sommes de contrôle ; limiter les métadonnées exposées et étudier le bourrage et le coût de sa mise en œuvre. Les adresses réseau, les volumes et horaires de trafic peuvent rester observables : documenter les fuites résiduelles, y compris celles de WebRTC.
+- **Frontière de confiance :** l'application et le navigateur des participants doivent être intègres ; un serveur qui remplace le code JavaScript peut compromettre les clés et les fichiers. Étudier les mécanismes de distribution et de vérification de l'application ; ne pas promettre une protection contre un terminal compromis ou un code malveillant servi aux participants. Faire relire le protocole et son implémentation avant d'affirmer une garantie de sécurité.
+- **Reprise :** reprendre après interruption réseau, fermeture d'onglet ou du navigateur et redémarrage de la machine, de l'un ou des deux côtés. Persister un journal vérifié des blocs et l'état cryptographique, retrouver ou redemander les autorisations d'accès aux fichiers et vérifier l'identité et l'intégrité du fichier source avant toute reprise. Prévoir une récupération protégée des clés et une politique d'expiration et de suppression explicite ; interdire toute réutilisation dangereuse de nonce après redémarrage.
+- **Limites de reprise :** une reprise ne peut pas être garantie si le fichier source, les données locales ou les clés sont supprimés ou corrompus, si l'espace disque manque, si les autorisations sont refusées ou si le correspondant reste indisponible. Détecter ces cas, expliquer l'action nécessaire et ne jamais annoncer une reprise réussie sans vérification.
+
+La persistance, la sécurité et le traitement progressif deviennent des dépendances du premier parcours produit 10 Gio : les concevoir ensemble dès le protocole, même si la correction des invariants et des simulateurs reste la première étape. La définition technique des primitives et du stockage exige un prototype, une vérification des API Chrome ciblées et une revue de sécurité ; elle n'est pas encore validée.
+
 ## Principes et dépendances
 
 - Livrer chaque étape avec ses tests de régression et une démonstration reproductible. Les tests de panne sont construits dès les premières corrections ; la phase 4 étend ensuite leur couverture.
@@ -39,7 +50,7 @@ Ces avancées ne clôturent aucun jalon : il manque notamment l'acquittement gé
 - [ ] Définir un identifiant unique par transfert, porté et vérifié sur toutes les trames pertinentes, y compris les vagues et les messages de contrôle ; ignorer les messages tardifs d'un autre transfert.
 - [ ] Spécifier les états, délais et transitions : préparation, actif, pause éventuelle, terminé, annulé, échoué et résultat inconnu. Propager les erreurs d'écriture et de fermeture à l'interface.
 - [ ] Concevoir les acquittements, retransmissions bornées et messages idempotents pour l'initialisation, les vagues et la fin ; tester la perte de chaque message et de son acquittement. Éviter toute confirmation prématurée de succès.
-- [ ] Implémenter annulation et reprise explicites. Distinguer reprise après coupure dans la session et reprise après rechargement : cette dernière dépend d'un stockage persistant et d'une stratégie de conservation des clés ; la spécifier et l'implémenter seulement si elle entre dans le périmètre retenu.
+- [ ] Implémenter annulation et reprise explicites après coupure, fermeture et redémarrage, avec stockage persistant et récupération protégée des clés. Définir les cas irréversibles et les messages présentés à l'utilisateur.
 - **Validation :** transferts successifs, trames périmées, perte d'acquittement, interruption dans les deux sens et reprise selon les garanties documentées ; aucun échec ni résultat inconnu affiché comme succès confirmé.
 
 ## 3. Sécurité des rooms et des contenus
