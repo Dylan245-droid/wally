@@ -1,0 +1,30 @@
+# WAlLY relay nº 2 — same binary as relay nº 1, second UDP port.
+# Rationale (PLAN.md §12.4 item 5, multi-relais MVP): each QUIC session is
+# one congestion window / one slice of the pipe, so a second relay path
+# claims a second slice. MVP shares this VPS; a later distinct VPS gives
+# true path independence.
+# Shared ACME cache is read-mostly: both services load the cached cert at
+# boot; a simultaneous renewal just means two LE requests (within rate limits).
+[Unit]
+Description=WAlLY WebTransport relay nº 2 (QUIC/HTTP-3 datagram relay with ACME)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=genese_estivale
+WorkingDirectory=/home/genese_estivale/apps/wally/server
+Environment=WALLY_PORT=4444
+Environment=WALLY_ACME_DOMAIN=wally.nounconcept.com
+Environment=WALLY_ACME_PRODUCTION=1
+Environment=WALLY_ACME_EMAIL=admin@nounconcept.com
+Environment=WALLY_ACME_CACHE=/home/genese_estivale/apps/wally/acme_cache
+Environment=WALLY_HTTP01_PORT=8082
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ExecStart=/home/genese_estivale/apps/wally/server/target/release/wally-server
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

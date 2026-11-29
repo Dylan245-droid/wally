@@ -1,0 +1,13 @@
+﻿<!DOCTYPE html>
+<html>
+<head><title>WebTransport Support Test</title></head>
+<body>
+<script>
+document.write('<p>Navigator: ' + navigator.userAgent + '</p>');
+document.write('<p>WebTransport available: ' + (typeof WebTransport !== 'undefined') + '</p>');
+if (typeof WebTransport !== 'undefined') {
+  document.write('<p>WebTransport constructor exists</p>');
+}
+</script>
+</body>
+</html>

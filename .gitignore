@@ -1,0 +1,11 @@
+.vercel
+node_modules/
+target/
+.wally-target/
+.publish-stage/
+.publish-control.py
+server/*.pem
+server/*.der
+server/*.p12
+server/acme_cache/
+.env*

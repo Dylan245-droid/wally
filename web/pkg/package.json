@@ -1,0 +1,16 @@
+{
+  "name": "orbit-wasm",
+  "type": "module",
+  "version": "0.2.0",
+  "license": "MIT OR Apache-2.0",
+  "files": [
+    "orbit_wasm_bg.wasm",
+    "orbit_wasm.js",
+    "orbit_wasm.d.ts"
+  ],
+  "main": "orbit_wasm.js",
+  "types": "orbit_wasm.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}

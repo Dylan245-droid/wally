@@ -1,0 +1,40 @@
+# Fly.io configuration for the WAlLY WebTransport relay.
+#
+#   UDP 443 -> internal 4443 (QUIC / WebTransport datagrams, the real thing)
+#   TCP  80 -> internal 8080 (Let's Encrypt HTTP-01 validation only)
+#
+# The ACME cache lives on a persistent volume so restarts don't burn the
+# Let's Encrypt rate limits (5 duplicate certificates per week per domain).
+
+app = "wally-relay"
+primary_region = "cdg"
+
+[build]
+  dockerfile = "server/Dockerfile"
+
+[env]
+  WALLY_PORT = "4443"
+  WALLY_HTTP01_PORT = "8080"
+  WALLY_ACME_CACHE = "/data/acme"
+
+[mounts]
+  source = "wally_data"
+  destination = "/data"
+
+# --- QUIC / WebTransport (UDP) -------------------------------------------
+[[services]]
+  protocol = "udp"
+  internal_port = 4443
+  [[services.ports]]
+    port = 443
+
+# --- Let's Encrypt HTTP-01 validation (TCP) -------------------------------
+[[services]]
+  protocol = "tcp"
+  internal_port = 8080
+  [[services.ports]]
+    port = 80
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

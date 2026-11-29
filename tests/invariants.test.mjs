@@ -1,0 +1,56 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import init, { Fountain } from '../pkg/orbit_wasm.js';
+import { WallyReceiver, WallySender } from '../public/client.js';
+import { encodeMeta, encodeFragment, validFragment, FRAGMENT_MAX_PAYLOAD, encodeTransfer, decodeTransfer, newTransferId, encodeDone, FRAME_META_ACK } from '../shared/frames.js';
+
+await init({ module_or_path: readFileSync(new URL('../web/pkg/orbit_wasm_bg.wasm', import.meta.url)) });
+const bytes = new Uint8Array(8192).map((_, i) => i % 251);
+const encoder = new Fountain(bytes, 4096);
+const meta = { filename: 'test.bin', payloadLength: encoder.payloadLen(), symbolSize: encoder.symbolSize(),
+  k: Number(encoder.k()), checksumHex: encoder.checksumHex(), budget: 100 };
+const receiver = new WallyReceiver();
+const symbol = encoder.encodeSymbol(0);
+const first = encodeFragment(0, 0, 4, 0, symbol.subarray(0, FRAGMENT_MAX_PAYLOAD));
+receiver.handleFragment(first);
+assert.equal(receiver.reassembly.size, 0, 'early fragments cannot mutate state');
+receiver.handleMeta(encodeMeta(meta));
+assert.ok(receiver.decoder, 'valid META creates a decoder');
+receiver.handleFragment(first);
+const entry = receiver.reassembly.get(0);
+const decoder = receiver.decoder;
+receiver.handleMeta(encodeMeta(meta));
+assert.equal(receiver.decoder, decoder, 'duplicate META preserves decoder');
+assert.equal(receiver.reassembly.get(0), entry, 'duplicate META preserves partial symbols');
+receiver.handleMeta(encodeMeta({ ...meta, filename: 'conflict' }));
+assert.equal(receiver.meta.filename, 'test.bin', 'conflicting META is ignored');
+const invalid = encodeFragment(1, 0, 4, 1, symbol.subarray(0, FRAGMENT_MAX_PAYLOAD));
+assert.equal(validFragment(invalid, meta.symbolSize), null);
+receiver.handleFragment(invalid);
+receiver.handleFragment(new Uint8Array([1]));
+assert.equal(receiver.reassembly.size, 1, 'invalid fragments do not alter reassembly');
+for (let seq = 1; seq < 4; seq++) {
+  const offset = seq * FRAGMENT_MAX_PAYLOAD;
+  receiver.handleFragment(encodeFragment(0, seq, 4, offset, symbol.subarray(offset, offset + FRAGMENT_MAX_PAYLOAD)));
+}
+assert.equal(receiver.fed, 1, 'only complete, valid symbols reach decoder');
+const incomplete = new WallyReceiver();
+incomplete.meta = { payloadLength: 2, totalWaves: 2, waveLen: 1 };
+incomplete.waveBytes = new Map([[0, new Uint8Array([1])]]);
+incomplete.finishWaved();
+assert.equal(incomplete.complete, false, 'missing wave cannot be reported as complete');
+const id = newTransferId();
+const otherId = newTransferId();
+assert.notEqual(id, otherId);
+const wrapped = encodeTransfer(id, first);
+assert.ok(wrapped.length <= 1200, 'transfer envelope fits the datagram limit');
+assert.equal(decodeTransfer(wrapped).id, id);
+assert.deepEqual(decodeTransfer(wrapped).frame, first);
+assert.equal(decodeTransfer(wrapped.subarray(0, 17)), null, 'truncated envelope is rejected');
+const sender = new WallySender();
+sender.transferId = id;
+const frames = [encodeTransfer(otherId, encodeDone()), encodeTransfer(otherId, new Uint8Array([FRAME_META_ACK]))];
+await sender.startReader({ datagrams: { readable: { getReader: () => ({ read: async () => frames.length ? { value: frames.shift(), done: false } : { done: true } }) } } }, 0);
+assert.equal(sender.done, false, 'stale DONE does not complete a new transfer');
+assert.notEqual(sender.metaAcknowledged, true, 'stale META acknowledgement is ignored');
+console.log('Receiver invariant tests passed');

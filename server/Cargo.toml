@@ -1,0 +1,21 @@
+[package]
+name = "wally-server"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+web-transport-quinn = "0.12"
+quinn = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs"] }
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "crypto"] }
+rustls = { version = "0.23", features = ["ring"] }
+rustls-pemfile = "2"
+rustls-acme = { version = "0.14", default-features = false, features = ["aws-lc-rs", "webpki-roots"] }
+futures = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+bytes = "1"
+url = "2"
+http = "1"
+pem-rfc7468 = { version = "1", features = ["alloc"] }
+rsa = "0.9.10"

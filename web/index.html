@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WAllY — Fountain-Coded File Transfer over WebTransport Datagrams</title>
+  <style>
+    body {
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 2rem;
+      background: #0d1117;
+      color: #c9d1d9;
+    }
+    h1 { color: #58a6ff; font-size: 1.6rem; }
+    .section {
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      padding: 1.25rem;
+      margin-bottom: 1.25rem;
+    }
+    .section h2 { color: #7ee787; font-size: 1.1rem; margin-top: 0; }
+    button {
+      background: #238636;
+      color: white;
+      border: none;
+      padding: 0.5rem 1rem;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 0.9rem;
+      margin-right: 0.5rem;
+    }
+    button:hover { background: #2ea043; }
+    button:disabled { background: #30363d; cursor: not-allowed; }
+    input, select {
+      background: #0d1117;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 0.4rem 0.6rem;
+      color: #c9d1d9;
+      font-size: 0.9rem;
+    }
+    .log {
+      font-family: 'SFMono-Regular', Consolas, monospace;
+      font-size: 0.8rem;
+      line-height: 1.4;
+      background: #010409;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 0.75rem;
+      height: 200px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 0.75rem;
+      margin-bottom: 0.75rem;
+    }
+    .stat {
+      background: #0d1117;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 0.5rem;
+      text-align: center;
+    }
+    .stat .value { font-size: 1.4rem; font-weight: bold; color: #58a6ff; }
+    .stat .label { font-size: 0.75rem; color: #8b949e; }
+    .hidden { display: none; }
+    .file-info { margin: 0.5rem 0; font-size: 0.85rem; color: #8b949e; }
+    .progress { height: 4px; background: #30363d; border-radius: 2px; margin: 0.5rem 0; }
+    .progress-bar { height: 100%; background: #238636; border-radius: 2px; transition: width 0.3s; }
+    .error { color: #f85149; }
+    .success { color: #7ee787; }
+    .warning { color: #d29922; }
+    .info { color: #58a6ff; }
+    a { color: #58a6ff; }
+  </style>
+</head>
+<body>
+  <h1>WAllY — Fountain-Coded Transfer over WebTransport Datagrams</h1>
+
+  <div class="section">
+    <h2>Host (Sender)</h2>
+    <div class="stats" id="host-stats">
+      <div class="stat"><div class="value" id="host-status">Idle</div><div class="label">Status</div></div>
+      <div class="stat"><div class="value" id="host-sent">0</div><div class="label">Symbols Sent</div></div>
+      <div class="stat"><div class="value" id="host-throughput">-</div><div class="label">Avg Throughput (MiB/s)</div></div>
+    </div>
+    <input type="file" id="file-input" class="hidden">
+    <button id="select-file-btn">Select File</button>
+    <button id="start-transfer-btn" class="hidden">Start Transfer</button>
+    <button id="cancel-transfer-btn" class="hidden">Cancel transfer</button>
+    <label><input type="checkbox" id="webtransport-only"> WebTransport only (no fallback)</label>
+    <div class="file-info" id="file-info"></div>
+    <div class="progress"><div class="progress-bar" id="host-progress" style="width:0%"></div></div>
+  </div>
+
+  <div class="section">
+    <h2>Guest (Receiver)</h2>
+    <div class="stats" id="guest-stats">
+      <div class="stat"><div class="value" id="guest-status">Idle</div><div class="label">Status</div></div>
+      <div class="stat"><div class="value" id="guest-fed">0</div><div class="label">Symbols Fed</div></div>
+      <div class="stat"><div class="value" id="guest-overhead">-</div><div class="label">Overhead (x)</div></div>
+    </div>
+    <button id="join-btn">Join Room (via link)</button>
+    <label>Simulated loss: <input type="range" id="loss-slider" min="0" max="30" value="0"> <span id="loss-value">0%</span></label>
+    <div class="file-info" id="guest-file-info"></div>
+    <button id="save-file-btn" class="hidden">💾 Save file</button>
+    <div class="progress"><div class="progress-bar" id="guest-progress" style="width:0%"></div></div>
+  </div>
+
+  <div class="section">
+    <h2>Room &amp; Logging</h2>
+    <div class="file-info">
+      <label>Room URL:</label>
+      <input type="url" id="room-url" readonly>
+      <button id="copy-btn">Copy</button>
+    </div>
+    <input type="url" id="join-url" placeholder="Enter room URL" class="hidden">
+    <button id="join-url-btn" class="hidden">Join</button>
+    <div class="log" id="log"></div>
+  </div>
+
+  <script type="module">
+    import { WallySender, WallyReceiver, loadWASM } from "./client.js";
+    import { WallyWebRTCSender, WallyWebRTCReceiver } from "./webrtc.js";
+
+    const logEl = document.getElementById("log");
+    const hostStatusEl = document.getElementById("host-status");
+    const guestStatusEl = document.getElementById("guest-status");
+    const hostSentEl = document.getElementById("host-sent");
+    const hostThroughputEl = document.getElementById("host-throughput");
+    const guestFedEl = document.getElementById("guest-fed");
+    const guestOverheadEl = document.getElementById("guest-overhead");
+    const hostProgressEl = document.getElementById("host-progress");
+    const guestProgressEl = document.getElementById("guest-progress");
+    const fileInfoEl = document.getElementById("file-info");
+    const guestFileInfoEl = document.getElementById("guest-file-info");
+
+    // Chrome mobile blocks programmatic downloads when the click's user
+    // activation has expired (decode happens seconds after Join), so keep
+    // the blob URL alive and offer a visible, tap-based Save button.
+    let saveUrl = null;
+    let saveName = "file.bin";
+    saveFileBtnHelper(); // defined below; wires the button
+
+    function saveFileBtnHelper() {
+      const btn = document.getElementById("save-file-btn");
+      btn.addEventListener("click", () => {
+        if (!saveUrl) return;
+        const a = document.createElement("a");
+        a.href = saveUrl;
+        a.download = saveName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        log(`Saved ${saveName}`);
+      });
+    }
+    const roomUrlEl = document.getElementById("room-url");
+    const selectFileBtn = document.getElementById("select-file-btn");
+    const startTransferBtn = document.getElementById("start-transfer-btn");
+    const cancelTransferBtn = document.getElementById("cancel-transfer-btn");
+    const fileInput = document.getElementById("file-input");
+    const lossSlider = document.getElementById("loss-slider");
+    const lossValueEl = document.getElementById("loss-value");
+    const copyBtn = document.getElementById("copy-btn");
+    const joinBtn = document.getElementById("join-btn");
+    const joinUrlInput = document.getElementById("join-url");
+    const joinUrlBtn = document.getElementById("join-url-btn");
+
+    let selectedFile = null;
+    let sender = null;
+    let receiver = null;
+    let roomId = null;
+
+    const WT_SERVER =
+      location.hostname === "localhost" || location.hostname === "127.0.0.1"
+        ? "https://127.0.0.1:4443" // relais local (self-signed, cert importé)
+        : "https://wally.nounconcept.com"; // relais VPS (certificat Let's Encrypt)
+    const HTTP_SERVER = window.location.origin;
+    const HAS_WEBTRANSPORT = typeof WebTransport !== "undefined";
+
+    let SenderClass, ReceiverClass;
+    if (HAS_WEBTRANSPORT) {
+      SenderClass = WallySender;
+      ReceiverClass = WallyReceiver;
+      log("WebTransport is supported — using WebTransport datagrams");
+    } else {
+      SenderClass = WallyWebRTCSender;
+      ReceiverClass = WallyWebRTCReceiver;
+      log("WebTransport not supported — falling back to WebRTC DataChannels", "info");
+    }
+
+    // Guide user to accept self-signed cert first
+    log("If this is your first time, visit https://localhost:4433 to accept the self-signed certificate");
+
+    function log(msg, type = "info") {
+      const ts = new Date().toLocaleTimeString();
+      const line = document.createElement("div");
+      line.className = type;
+      line.textContent = `[${ts}] ${msg}`;
+      logEl.appendChild(line);
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    lossSlider.addEventListener("input", () => {
+      lossValueEl.textContent = `${lossSlider.value}%`;
+    });
+
+    selectFileBtn.addEventListener("click", () => {
+      fileInput.click();
+    });
+
+    fileInput.addEventListener("change", (e) => {
+      selectedFile = e.target.files[0];
+      if (selectedFile) {
+        fileInfoEl.textContent = `${selectedFile.name} (${(selectedFile.size / 1048576).toFixed(2)} MB)`;
+        startTransferBtn.classList.remove("hidden");
+      }
+    });
+
+    startTransferBtn.addEventListener("click", async () => {
+      if (!selectedFile) return;
+      startTransferBtn.disabled = true;
+      hostStatusEl.textContent = "Connecting...";
+
+      try {
+        // Create room via HTTP API
+        const roomRes = await fetch(`${HTTP_SERVER}/api/rooms`, { method: "POST" });
+        const roomData = await roomRes.json();
+        roomId = roomData.roomId;
+        const roomUrl = `${window.location.origin}?room=${roomId}`;
+        roomUrlEl.value = roomUrl;
+
+        sender = new SenderClass({
+          filename: selectedFile.name,
+          symbolSize: 4096,
+          budget: 10000,
+          onLog: (m) => log(m),
+          onProgress: (p) => {
+            hostSentEl.textContent = p.sent.toFixed(0);
+            hostThroughputEl.textContent = p.avg.toFixed(2);
+            if (p.wave && p.totalWaves) {
+              hostStatusEl.textContent = `Sending (wave ${p.wave}/${p.totalWaves})`;
+            }
+            if (p.sent && p.meta) {
+              // Denominator = ALL waves' symbols, not one wave's K: sent is
+              // cumulative, so the per-wave K pinned the bar at 100% from the
+              // end of wave 1 onward.
+              const totalK = Math.ceil(p.meta.payloadLength / p.meta.symbolSize);
+              const frac = Math.min(p.sent / totalK, 1);
+              hostProgressEl.style.width = `${frac * 100}%`;
+            }
+          },
+          ...(HAS_WEBTRANSPORT ? {} : { signalingUrl: HTTP_SERVER, roomId }),
+        });
+
+        await loadWASM();
+
+        if (HAS_WEBTRANSPORT) {
+          await sender.connect(WT_SERVER, roomId);
+          cancelTransferBtn.classList.remove("hidden");
+          hostStatusEl.textContent = "Sending...";
+          hostStatusEl.className = "info";
+          await sender.sendPayload(selectedFile);
+
+          hostStatusEl.textContent = "Waiting for DONE...";
+          // The sender's background reader flags DONE when the receiver confirms.
+          const doneDeadline = Date.now() + 60000;
+          while (!sender.done && Date.now() < doneDeadline) {
+            sender.checkCancelled();
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
+          if (sender.done) {
+            log("Receiver confirmed completion (DONE)");
+            hostStatusEl.textContent = "Complete";
+            hostStatusEl.className = "success";
+          } else {
+            log("Timeout waiting for DONE confirmation");
+            hostStatusEl.textContent = "Result unknown — confirmation not received";
+            hostStatusEl.className = "error";
+          }
+          if (sender.done) hostProgressEl.style.width = "100%";
+        } else {
+          // WebRTC mode
+          const payload = new Uint8Array(await selectedFile.arrayBuffer());
+          const result = await sender.start(payload);
+          hostStatusEl.textContent = result.confirmed ? "Complete" : "Result unknown — confirmation not received";
+          hostStatusEl.className = result.confirmed ? "success" : "error";
+          if (result.confirmed) hostProgressEl.style.width = "100%";
+        }
+      } catch (e) {
+        log(`Error: ${e.message}`, "error");
+        hostStatusEl.textContent = e.name === "AbortError" ? "Cancelled" : "Failed";
+        hostStatusEl.className = "error";
+      } finally {
+        cancelTransferBtn.classList.add("hidden");
+        startTransferBtn.disabled = false;
+      }
+    });
+
+    cancelTransferBtn.addEventListener("click", () => sender?.cancel());
+
+    joinBtn.addEventListener("click", async () => {
+      const urlParams = new URLSearchParams(window.location.search);
+      roomId = urlParams.get("room");
+      if (!roomId) {
+        log("No room ID in URL — paste a share link or create a room first");
+        return;
+      }
+      await startReceiver(roomId);
+    });
+
+    joinUrlBtn.addEventListener("click", async () => {
+      const url = new URL(joinUrlInput.value);
+      roomId = url.searchParams.get("room");
+      if (!roomId) {
+        log("Invalid room URL");
+        return;
+      }
+      await startReceiver(roomId);
+    });
+
+    async function startReceiver(roomId) {
+      const loss = parseInt(lossSlider.value) / 100;
+      guestStatusEl.textContent = "Connecting...";
+
+      receiver = new ReceiverClass({
+        loss,
+        onLog: (m) => log(m),
+        onProgress: (p) => {
+          guestFedEl.textContent = (p.fed ?? 0).toFixed(0);
+        },
+        onResult: (r) => {
+          guestStatusEl.textContent = "Complete!";
+          guestStatusEl.className = "success";
+          const totalK = Math.ceil(r.meta.payloadLength / r.meta.symbolSize); // total symbols across all waves
+          const oh = totalK ? (r.fed / totalK) : (r.fed / r.meta.k);
+          const mbps = (r.mbps ?? 0).toFixed(2);
+          guestOverheadEl.textContent = `${oh.toFixed(3)}x`;
+          guestProgressEl.style.width = "100%";
+          log(`Decoded ${r.payload.length} bytes (overhead ${oh.toFixed(3)}x)`);
+          guestFileInfoEl.textContent = `Received: ${r.meta.filename} (${(r.payload.length / 1048576).toFixed(2)} MB)`;
+
+          // Attempt auto-download (desktop usually allows it), but keep the
+          // blob URL alive and show the Save button for mobile Chrome where
+          // programmatic downloads are blocked without a fresh gesture.
+          const blob = new Blob([r.payload]);
+          saveUrl = URL.createObjectURL(blob);
+          saveName = r.meta.filename;
+          const btn = document.getElementById("save-file-btn");
+          btn.textContent = `💾 Save ${saveName}`;
+          btn.classList.remove("hidden");
+          const a = document.createElement("a");
+          a.href = saveUrl;
+          a.download = saveName;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        },
+        ...(HAS_WEBTRANSPORT ? {} : { signalingUrl: HTTP_SERVER, roomId }),
+      });
+
+       await loadWASM();
+
+       if (HAS_WEBTRANSPORT) {
+         await receiver.connect(WT_SERVER, roomId);
+         guestStatusEl.textContent = "Receiving...";
+         guestStatusEl.className = "info";
+
+         // Update progress
+         const progressInterval = setInterval(() => {
+           if (receiver.fed > 0 && receiver.meta) {
+             // Bar semantics = waves decoded / total: the file only exists
+             // once ALL waves are decoded. fed is cumulative, so the old
+             // fed/k pinned the bar at 100% right after wave 1 for the rest
+             // of the transfer.
+             if (receiver.meta.totalWaves) {
+               const total = receiver.meta.totalWaves;
+               const done = receiver.wavesDone ?? 0;
+               guestProgressEl.style.width = `${Math.min(done / total, 1) * 100}%`;
+               if (!receiver.complete) {
+                 guestStatusEl.textContent =
+                   done >= total ? "Assembling final file..." : `Receiving... (${done}/${total} waves)`;
+               }
+             } else {
+               const frac = Math.min(receiver.fed / receiver.meta.k, 1);
+               guestProgressEl.style.width = `${frac * 100}%`;
+             }
+           }
+         }, 200);
+
+         await receiver.receiveLoop();
+         clearInterval(progressInterval);
+       } else {
+         // WebRTC mode — receiver invokes onResult internally on decode
+         guestStatusEl.textContent = "Waiting for host...";
+         guestStatusEl.className = "info";
+         await receiver.receive();
+       }
+    }
+
+    copyBtn.addEventListener("click", () => {
+      roomUrlEl.select();
+      navigator.clipboard.writeText(roomUrlEl.value);
+      log("Room URL copied to clipboard");
+    });
+
+    // Auto-join if ?room=<id> in URL
+    window.addEventListener("load", () => {
+      const urlParams = new URLSearchParams(window.location.search);
+      if (urlParams.get("room")) {
+        log("Found room ID in URL — ready to join");
+      }
+      log("WAllY client loaded. This demo requires Chrome/Edge (WebTransport support).");
+    });
+  </script>
+</body>
+</html>
