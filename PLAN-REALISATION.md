@@ -6,6 +6,10 @@ Ce plan complète le handoff historique `PLAN.md` ; il ne considère pas ses pha
 
 Le protocole v2 ajoute une enveloppe à identifiant de transfert, ainsi que des acquittements et répétitions pour META et DONE. Il est incompatible avec les anciens clients ; l'identifiant ne constitue pas une authentification.
 
+**Publication et vérifications :** le dépôt public GitHub est relié à Vercel ; le commit `0fb18c8` a été déployé et la CI GitHub Actions a réussi `npm test`. La suite couvre notamment des transferts simulés et la perte initiale de META_ACK et DONE sur les deux chemins simulés. La CI et le déploiement Vercel s'exécutent indépendamment : la réussite de la CI ne conditionne pas encore la mise en production. Les services VPS sur UDP 443 et 4444 ont été constatés actifs ; le code du relais présent dans le dépôt n'a pas été déployé sur le VPS lors de cette publication. Aucun test de transfert complet en navigateur réel n'a été établi par ces vérifications.
+
+**État par phase :** 0 partielle (tests automatisés et copie `public/` identifiée, matrice de compatibilité à compléter) ; 1 partielle (invariants et WebRTC corrigés en partie, couverture incomplète) ; 2 partielle (identifiant, META/DONE acquittés et annulation locale, sans reprise) ; 3 non achevée (pas d'authentification ni E2EE) ; 4 partielle (simulations et quelques pertes de contrôle, sans matrice de panne complète) ; 5 partielle (compteurs d'émission, sans référence par chemin) ; 6 partielle (lecture des gros fichiers par vagues côté WebTransport, réception en mémoire et WASM sur le thread principal) ; 7 non évaluée (deux ports sur le même hôte ne démontrent pas l'indépendance des chemins).
+
 Ces avancées ne clôturent aucun jalon : il manque notamment l'acquittement généralisé du contrôle, l'annulation distante et la reprise, l'authentification et les quotas des rooms, le chiffrement, les mesures par chemin, l'écriture progressive et le Worker WASM. Les tests en navigateur et l'évaluation de relais indépendants restent à réaliser.
 
 ## Principes et dépendances

@@ -2,7 +2,7 @@
 
 **Reliability without the reliability layer.**
 
-WAllY transfers files over the public Internet using **rateless fountain codes** on top of **unreliable WebTransport datagrams** (QUIC/HTTP-3). Unlike WebRTC/SCTP which retransmits lost packets (causing head-of-line blocking), WAllY's fountain codec absorbs losses at the application layer — the sender simply emits more encoded symbols, and the receiver decodes from any subset that covers enough equations.
+WAllY is an experimental browser file-transfer project using fountain codes over unreliable WebTransport datagrams (QUIC/HTTP-3). The codec can reconstruct a file from sufficiently many suitable encoded symbols. A WebRTC fallback uses an unordered DataChannel configured without retransmissions; successful reconstruction and control delivery still depend on the limits and behavior of the implementation.
 
 **WebRTC fallback** is available for browsers without WebTransport support (Safari, Firefox). The WebRTC deployment is live on Vercel — see [Live Demo](#live-demo-webrtc-fallback).
 
@@ -20,17 +20,25 @@ Browser B ──┘                                         ├──► Fountai
 - **Transport**: WebTransport datagrams (unreliable, unordered, congestion-controlled QUIC)
 - **Fallback**: WebRTC data channels (signaling via HTTP API, deployed on Vercel + Upstash Redis)
 - **Codec**: orbit-fountain (LT + LDPC + HDPC rateless codes) compiled to WASM
-- **Server**: stateless datagram relay — forwards between 2 peers in a room, no buffering
+- **Server**: room-based relay with in-memory session state; it forwards datagrams to other sessions in the room without storing file contents. Admission is not currently authenticated or limited to two participants.
 
 ## Live Demo (WebRTC fallback)
 
 **https://wally-sigma-ten.vercel.app**
 
-- Works in **any browser** (Chrome, Firefox, Safari, Edge)
+- Intended for browsers with WebTransport or WebRTC DataChannel support; browser compatibility has not yet been comprehensively tested.
 - Uses WebRTC DataChannels when WebTransport is unavailable
 - Signaling via HTTPS API on Vercel, rooms persisted in Upstash Redis (`UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN`)
 
 From the Vercel page, Chrome uses the **WebTransport relay on the project VPS** (`wally.nounconcept.com`, Let's Encrypt production certificate, QUIC on **UDP 443**) — no tricks needed.
+
+The browser also attempts a second connection to the same host on UDP 4444. These are separate relay processes, not independently hosted network paths.
+
+## Current status and security
+
+The v2 framing protocol has a per-transfer identifier and acknowledgements for META and DONE. WebTransport supports local cancellation and reads large input files one wave at a time. The receiver still assembles the full output in memory, and the codec runs on the main thread. Resume, remote cancellation and complete failure handling remain unfinished.
+
+Rooms and metadata are not authenticated, and file contents are not end-to-end encrypted. A transfer identifier and a checksum are not security guarantees. Do not rely on the current implementation for confidential files or exposure to untrusted participants. See [PLAN-REALISATION.md](PLAN-REALISATION.md) for the work remaining and test limitations.
 
 ## Relay TLS modes (wally-server)
 
@@ -60,14 +68,14 @@ End-to-end validation (independent client): aioquic (Python) performs a full han
 
 ```bash
 # 1. Start the WebTransport relay server (Rust)
-cd wally
-cargo run --release -p wally-server
+cargo run --release --manifest-path server/Cargo.toml
 
 # 2. Start the HTTP signaling + static file server (Node.js)
 node web/serve.mjs
 
 # 3. Run tests
-node tests/datagram.test.mjs
+npm install
+npm test
 ```
 
 Open `http://127.0.0.1:8787/` in Chrome/Edge. Create a room on one tab, open the shareable link on another.
@@ -80,8 +88,7 @@ For browsers without WebTransport (Safari/Firefox), the page automatically falls
 wally/
 ├── PLAN.md              # Full handoff document (vision, phases, pitfalls)
 ├── README.md            # This file
-├── Cargo.toml           # Workspace root (includes wally-server)
-├── server/              # Rust WebTransport relay (web-transport-quinn)
+├── server/              # Rust WebTransport relay and its Cargo.toml
 │   └── src/main.rs
 ├── web/                 # Browser demo
 │   ├── index.html       # Host/Guest UI (auto-detects WebTransport vs WebRTC)
@@ -95,10 +102,16 @@ wally/
 ├── api/
 │   └── index.js         # Vercel serverless function (WebRTC deployment)
 ├── vercel.json          # Vercel deployment config
-├── paper/               # Paper 2 LaTeX (Phase 8)
-└── tests/
-    └── datagram.test.mjs  # End-to-end encoding/framing tests
+├── public/              # Vercel-served copies of browser files and WASM
+├── .github/workflows/   # GitHub Actions test workflow
+└── tests/               # Framing, API, invariants and simulated transfers
 ```
+
+`api/index.js` serves files from `public/` first; changes to browser files or `shared/frames.js` must currently be synchronized to `public/` before deployment. The repository's `pkg/` contains the WASM module used by Node tests.
+
+## Deployment
+
+The public repository is [Dylan245-droid/wally](https://github.com/Dylan245-droid/wally). Pushes to its connected main branch trigger Vercel deployments; GitHub Actions runs `npm test` separately. Deployments are not currently gated on CI passing. The VPS relay is operated separately and is not updated by this pipeline.
 
 ## Framing Protocol
 
@@ -122,7 +135,7 @@ WebTransport datagrams are MTU-limited (~1200 bytes). Fountain symbols can be la
 
 ## Performance
 
-Tested with simulated datagram loss:
+Historical results from simulated datagram loss, not a current benchmark or a guarantee for real networks:
 
 | Size    | Symbol | Loss | Overhead | Result |
 |---------|--------|------|----------|--------|
@@ -135,4 +148,4 @@ Tested with simulated datagram loss:
 ## Related Work
 
 - **Orbit** (`../orbit/`) — sibling project with native QUIC transport, WebRTC bridge, and the fountain codec this project builds on.
-- See `PLAN.md` for the full research plan, known pitfalls, and paper outline.
+- See `PLAN-REALISATION.md` for the current implementation plan and `PLAN.md` for the historical handoff.
