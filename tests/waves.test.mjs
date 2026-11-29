@@ -38,7 +38,7 @@ class FakeWebTransport {
     this.key = `${u.host}|${roomId}`;
     let pair = rooms.get(this.key);
     if (!pair) {
-      pair = { sides: [] };
+      pair = { sides: [], cut: false, droppedAfterCut: [0, 0], delivered: [0, 0] };
       rooms.set(this.key, pair);
     }
     this.index = pair.sides.length;
@@ -57,15 +57,23 @@ class FakeWebTransport {
       writable: {
         getWriter: () => ({
           write: async (data) => {
+            const pair = rooms.get(self.key);
+            if (self.closedFlag) throw new Error("Simulated transport closed");
+            if (pair?.cut) {
+              pair.droppedAfterCut[self.index]++;
+              return;
+            }
             const frame = decodeTransfer(data)?.frame;
             if (self.key.includes("waves-12MB") && self.index === 1 &&
                 (frame?.[0] === FRAME_META_ACK || frame?.[0] === FRAME_DONE) && (droppedControl.get(frame[0]) ?? 0) < 2) {
               droppedControl.set(frame[0], (droppedControl.get(frame[0]) ?? 0) + 1);
               return;
             }
-            const pair = rooms.get(self.key);
             const peer = pair?.sides[1 - self.index];
-            if (peer) peer._deliver(data);
+            if (peer && !peer.closedFlag) {
+              pair.delivered[self.index]++;
+              peer._deliver(data);
+            }
           },
           releaseLock() {},
         }),
@@ -73,8 +81,8 @@ class FakeWebTransport {
       readable: {
         getReader: () => ({
           read: async () => {
-            if (self.incoming.length) return { done: false, value: self.incoming.shift() };
             if (self.closedFlag) return { done: true };
+            if (self.incoming.length) return { done: false, value: self.incoming.shift() };
             const v = await new Promise((res) => self.waiters.push(res));
             return v ? { done: false, value: v } : { done: true };
           },
@@ -85,6 +93,7 @@ class FakeWebTransport {
   }
 
   _deliver(data) {
+    if (this.closedFlag) return;
     const w = this.waiters.shift();
     if (w) {
       // Hand directly to the pending read — otherwise the data would
@@ -97,6 +106,7 @@ class FakeWebTransport {
 
   close() {
     this.closedFlag = true;
+    this.incoming = [];
     this.waiters.forEach((w) => w(null));
     this.waiters = [];
   }
@@ -171,18 +181,18 @@ async function runTransfer(size, label, opts = {}) {
   });
   console.log(`__CONNECTING__ ${label}`);
 
-  await sender.connect("https://fake?room=" + roomId, roomId);
-  await receiver.connect("https://fake?room=" + roomId, roomId);
+  await sender.connect("https://fake", roomId);
+  await receiver.connect("https://fake", roomId);
 
   if (opts.killPathB) {
-    // Simulate path B death mid-transfer: close the RECEIVER's side of the
-    // secondary pair. Its read loop ends; the sender must re-route all
-    // bulk symbols to the primary (stale-presence rule) and still finish
-    // via the fountain's rescue — the file survives a dead path.
+    // Drop traffic in both directions while leaving the sessions open: this
+    // models a silent network outage, so path freshness must expire before
+    // the sender routes traffic exclusively over the primary path.
     setTimeout(() => {
       const pair = rooms.get("fake:4444|" + roomId);
       if (pair?.sides[1]) {
-        pair.sides[1].close();
+        pair.primaryBeforeCut = rooms.get("fake|" + roomId)?.delivered[0] ?? 0;
+        pair.cut = true;
         console.log(`__PATH_B_DEAD__ ${label}`);
       }
     }, 1500);
@@ -199,6 +209,14 @@ async function runTransfer(size, label, opts = {}) {
     for (let i = 0; i < 200 && !sender.done; i++) await new Promise(r => setTimeout(r, 25));
     assert(sender.done, `${label}: sender receives DONE after injected control loss`);
   }
+  if (opts.killPathB) {
+    const pair = rooms.get("fake:4444|" + roomId);
+    assert(pair?.cut, `${label}: path B outage was injected`);
+    assert(pair.droppedAfterCut[0] > 0 && pair.droppedAfterCut[1] > 0,
+      `${label}: traffic was blocked in both directions`);
+    assert(rooms.get("fake|" + roomId)?.delivered[0] > pair.primaryBeforeCut,
+      `${label}: path A carried sender traffic after the outage`);
+  }
   receiver.close();
   sender.close();
   disarmWatchdog();
@@ -214,6 +232,7 @@ async function runTransfer(size, label, opts = {}) {
 }
 
 // --- Test 1: waved mode (12 MB → 2 waves) ---
+if (process.env.WALLY_TEST_SCENARIO !== "multipath") {
 const r1 = await runTransfer(12 * 1024 * 1024, "waves-12MB", { blob: true });
 assert(r1.meta.mode === "waves", "waves-12MB: meta.mode === 'waves'");
 assert(droppedControl.get(FRAME_META_ACK) === 2 && droppedControl.get(FRAME_DONE) === 2, "control loss was injected on both paths");
@@ -244,12 +263,13 @@ console.log(
   `bitmap overhead: ${oh5.toFixed(3)}x (fed=${r5.fed}, totalK=${totalK5}, dropped=${r5.dropped})`
 );
 assert(oh5 < 1.5, `waves-bitmap: overhead ${oh5.toFixed(3)}x < 1.5x (holes-only rescue)`);
+}
 
 // --- Test 6: multi-relay — path B dies mid-transfer ---
 // Both peers hold path A (443) and path B (4444); B is killed 1.5 s in.
 // Validates the multi-relay MVP: bulk round-robin over live paths, stale
-// presence re-routes everything to the primary, and the transfer still
-// completes — the file survives the death of a whole relay path.
+// presence re-routes traffic to the primary, and the transfer still
+// completes despite a simulated bidirectional outage.
 const r6 = await runTransfer(12 * 1024 * 1024, "multipath-death", {
   killPathB: true,
 });

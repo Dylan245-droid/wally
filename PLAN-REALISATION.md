@@ -10,6 +10,8 @@ Le protocole v2 ajoute une enveloppe à identifiant de transfert, ainsi que des 
 
 **État par phase :** 0 partielle (tests automatisés et copie `public/` identifiée, matrice de compatibilité à compléter) ; 1 partielle (invariants et WebRTC corrigés en partie, couverture incomplète) ; 2 partielle (identifiant, META/DONE acquittés et annulation locale, sans reprise) ; 3 non achevée (pas d'authentification ni E2EE) ; 4 partielle (simulations et quelques pertes de contrôle, sans matrice de panne complète) ; 5 partielle (compteurs d'émission, sans référence par chemin) ; 6 partielle (lecture des gros fichiers par vagues côté WebTransport, réception en mémoire et WASM sur le thread principal) ; 7 non évaluée (deux ports sur le même hôte ne démontrent pas l'indépendance des chemins).
 
+**Tests de panne :** le scénario de coupure du chemin secondaire a été corrigé : l'ancienne URL de test empêchait la coupure de viser la bonne room et le simulateur continuait à livrer des messages après fermeture. Le scénario bloque désormais les deux sens et vérifie que le chemin principal transporte des données après la coupure ; un fichier de 12 Mio a été reconstruit à l'identique en simulation. Cela ne valide ni une panne de relais réel ni les autres scénarios de la phase 4.
+
 Ces avancées ne clôturent aucun jalon : il manque notamment l'acquittement généralisé du contrôle, l'annulation distante et la reprise, l'authentification et les quotas des rooms, le chiffrement, les mesures par chemin, l'écriture progressive et le Worker WASM. Les tests en navigateur et l'évaluation de relais indépendants restent à réaliser.
 
 ## Cible produit retenue
