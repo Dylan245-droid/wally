@@ -12,6 +12,8 @@ Le protocole v2 ajoute une enveloppe à identifiant de transfert, ainsi que des 
 
 **Tests de panne :** le scénario de coupure du chemin secondaire a été corrigé : l'ancienne URL de test empêchait la coupure de viser la bonne room et le simulateur continuait à livrer des messages après fermeture. Le scénario bloque désormais les deux sens et vérifie que le chemin principal transporte des données après la coupure ; un fichier de 12 Mio a été reconstruit à l'identique en simulation. Cela ne valide ni une panne de relais réel ni les autres scénarios de la phase 4.
 
+**Rejets d'écriture :** côté émetteur WebTransport, un symbole partiellement écrit est réémis intégralement sur un autre chemin disponible ; si tous les chemins rejettent l'écriture, l'erreur remonte. Les écrivains déjà obtenus et l'encodeur sont libérés si l'acquisition d'un écrivain échoue. Ces cas sont couverts par des tests ciblés ; ils ne couvrent pas encore toutes les coupures ni les erreurs côté récepteur et WebRTC.
+
 Ces avancées ne clôturent aucun jalon : il manque notamment l'acquittement généralisé du contrôle, l'annulation distante et la reprise, l'authentification et les quotas des rooms, le chiffrement, les mesures par chemin, l'écriture progressive et le Worker WASM. Les tests en navigateur et l'évaluation de relais indépendants restent à réaliser.
 
 ## Cible produit retenue

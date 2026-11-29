@@ -53,4 +53,38 @@ const frames = [encodeTransfer(otherId, encodeDone()), encodeTransfer(otherId, n
 await sender.startReader({ datagrams: { readable: { getReader: () => ({ read: async () => frames.length ? { value: frames.shift(), done: false } : { done: true } }) } } }, 0);
 assert.equal(sender.done, false, 'stale DONE does not complete a new transfer');
 assert.notEqual(sender.metaAcknowledged, true, 'stale META acknowledgement is ignored');
+
+const writeError = new Error('simulated write rejection');
+const fallback = new WallySender();
+fallback.transferId = id;
+fallback.sessions = [{}, {}];
+fallback.pathSeen = { 0: performance.now(), 1: performance.now() };
+let delivered = 0;
+let attempts = 0;
+fallback.activeWrites = [
+  { write: async () => { if (++attempts === 2) throw writeError; } },
+  { write: async () => { delivered++; } },
+];
+await fallback.sendSymbolRR(0, symbol);
+assert.equal(delivered, Math.ceil(symbol.length / FRAGMENT_MAX_PAYLOAD),
+  'a partially written symbol is retried in full on a healthy path');
+assert.equal(fallback.pathSeen[0], undefined, 'failed path is not considered fresh');
+fallback.pathSeen = { 0: performance.now(), 1: performance.now() };
+fallback.activeWrites[0] = { write: async () => { throw writeError; } };
+fallback.activeWrites[1] = { write: async () => { throw writeError; } };
+await assert.rejects(() => fallback.sendSymbolRR(1, symbol), /No transfer path could write/,
+  'failure of every path is surfaced');
+await assert.rejects(() => fallback.broadcast(encodeMeta(meta)), /simulated write rejection/,
+  'control failure is surfaced when all writes reject');
+
+const acquisition = new WallySender();
+let released = false;
+acquisition.session = {};
+acquisition.sessions = [
+  { datagrams: { writable: { getWriter: () => ({ releaseLock: () => { released = true; } }) } } },
+  { datagrams: { writable: { getWriter: () => { throw new Error('writer unavailable'); } } } },
+];
+await assert.rejects(() => acquisition.sendPayload(bytes), /writer unavailable/);
+assert.equal(released, true, 'writers acquired before a rejection are released');
+assert.equal(acquisition.encoder, null, 'encoder is released after writer acquisition failure');
 console.log('Receiver invariant tests passed');

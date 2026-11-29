@@ -347,11 +347,23 @@ export class WallySender {
   async sendSymbolRR(esi, symbol) {
     this.checkCancelled();
     const live = this.bulkPathIndex();
-    const p = live[this.rrCursor % live.length];
+    const start = this.rrCursor % live.length;
     this.rrCursor += 1;
-    const w = this.activeWrites[p];
-    if (!w) return; // path vanished mid-write: symbol lost, fountain forgives
-    await this.sendSymbol(w, esi, symbol);
+    const errors = [];
+    for (let i = 0; i < live.length; i++) {
+      const p = live[(start + i) % live.length];
+      const w = this.activeWrites[p];
+      if (!w) { errors.push(new Error(`Path ${p} has no writer`)); continue; }
+      try {
+        await this.sendSymbol(w, esi, symbol);
+        return;
+      } catch (e) {
+        delete this.pathSeen[p];
+        errors.push(e);
+        this.opts.onLog(`Path ${p} write failed: ${e.message}`);
+      }
+    }
+    throw new AggregateError(errors, "No transfer path could write the symbol");
   }
 
   /** Writes a small control frame to EVERY connected path (META, wave
@@ -426,9 +438,10 @@ export class WallySender {
       };
     }
 
-    const writes = this.sessions.map((s) => s.datagrams.writable.getWriter());
+    const writes = [];
     this.activeWrites = writes;
     try {
+    for (const s of this.sessions) writes.push(s.datagrams.writable.getWriter());
 
     // Wait for the receiver to announce itself via KEEPALIVE before
     // streaming: the relay drops datagrams sent before the 2nd peer joins.
