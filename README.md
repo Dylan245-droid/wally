@@ -26,7 +26,7 @@ Browser B ──┘                                         ├──► Fountai
 
 **https://wally-sigma-ten.vercel.app**
 
-The live site currently serves the last deployed version; features described as a local prototype below may not yet be published. Desktop Chrome is the first supported target. Rooms for the legacy signaling API use Upstash Redis when configured (`UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN`).
+The live site currently serves the last production version. The experimental prototype is published separately on the `milestone/resumable-secure` preview branch. Desktop Chrome is the first supported target. Rooms for the legacy signaling API use Upstash Redis when configured (`UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN`).
 
 From the Vercel page, Chrome uses the **WebTransport relay on the project VPS** (`wally.nounconcept.com`, Let's Encrypt production certificate, QUIC on **UDP 443**) — no tricks needed.
 
@@ -36,7 +36,7 @@ The browser also attempts a second connection to the same host on UDP 4444. Thes
 
 The local prototype adds encrypted transport, acknowledged pause, and resumable WebTransport transfers. Completed waves are stored locally and verified before acknowledgement; output is saved progressively. A sender must select the original file again when resuming. Browser storage may be unavailable, evicted, deleted, or run out of space; in such cases recovery cannot be guaranteed. WASM still runs on the main thread.
 
-The intended first supported platform is desktop Chrome, with a target of files up to 3 GB and recovery after browser or machine restarts. A 3 GiB capacity test is in progress. The experimental cryptographic protocol has **not** received independent security review.
+The intended first supported platform is desktop Chrome, with a target of files up to 3 GB and recovery after browser or machine restarts. A simulated 3 GiB transfer passed a Chrome restart, streamed save and full manifest verification; its transport and save picker were simulated, so real two-computer validation remains outstanding. The experimental cryptographic protocol has **not** received independent security review.
 
 The share link is a bearer capability: anyone obtaining its secret can attempt to participate. The displayed code confirms that both sides have the same link; it does not distinguish two holders of that link. The relay can deny service and observe traffic volume and timing. The current implementation has not been independently audited; do not rely on it for sensitive files until it has been reviewed. See [SECURITY-MODEL.md](SECURITY-MODEL.md) and [PLAN-REALISATION.md](PLAN-REALISATION.md).
 
