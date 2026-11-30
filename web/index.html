@@ -1,137 +1,48 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="fr">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>WAllY — Fountain-Coded File Transfer over WebTransport Datagrams</title>
+  <meta name="theme-color" content="#111b19">
+  <title>Wally — Transfert de fichiers</title>
   <style>
-    body {
-      font-family: 'Segoe UI', system-ui, sans-serif;
-      max-width: 960px;
-      margin: 0 auto;
-      padding: 2rem;
-      background: #0d1117;
-      color: #c9d1d9;
-    }
-    h1 { color: #58a6ff; font-size: 1.6rem; }
-    .section {
-      background: #161b22;
-      border: 1px solid #30363d;
-      border-radius: 8px;
-      padding: 1.25rem;
-      margin-bottom: 1.25rem;
-    }
-    .section h2 { color: #7ee787; font-size: 1.1rem; margin-top: 0; }
-    button {
-      background: #238636;
-      color: white;
-      border: none;
-      padding: 0.5rem 1rem;
-      border-radius: 6px;
-      cursor: pointer;
-      font-size: 0.9rem;
-      margin-right: 0.5rem;
-    }
-    button:hover { background: #2ea043; }
-    button:disabled { background: #30363d; cursor: not-allowed; }
-    input, select {
-      background: #0d1117;
-      border: 1px solid #30363d;
-      border-radius: 6px;
-      padding: 0.4rem 0.6rem;
-      color: #c9d1d9;
-      font-size: 0.9rem;
-    }
-    .log {
-      font-family: 'SFMono-Regular', Consolas, monospace;
-      font-size: 0.8rem;
-      line-height: 1.4;
-      background: #010409;
-      border: 1px solid #30363d;
-      border-radius: 6px;
-      padding: 0.75rem;
-      height: 200px;
-      overflow-y: auto;
-      white-space: pre-wrap;
-      word-break: break-all;
-    }
-    .stats {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 0.75rem;
-      margin-bottom: 0.75rem;
-    }
-    .stat {
-      background: #0d1117;
-      border: 1px solid #30363d;
-      border-radius: 6px;
-      padding: 0.5rem;
-      text-align: center;
-    }
-    .stat .value { font-size: 1.4rem; font-weight: bold; color: #58a6ff; }
-    .stat .label { font-size: 0.75rem; color: #8b949e; }
-    .hidden { display: none; }
-    .file-info { margin: 0.5rem 0; font-size: 0.85rem; color: #8b949e; }
-    .progress { height: 4px; background: #30363d; border-radius: 2px; margin: 0.5rem 0; }
-    .progress-bar { height: 100%; background: #238636; border-radius: 2px; transition: width 0.3s; }
-    .error { color: #f85149; }
-    .success { color: #7ee787; }
-    .warning { color: #d29922; }
-    .info { color: #58a6ff; }
-    a { color: #58a6ff; }
+    :root{color-scheme:light;--ink:#152520;--muted:#66756d;--line:#dce4dc;--green:#226849;--deep:#143d2c;--cream:#f5f6ef;--white:#fff;--lime:#d5f0a9}
+    *{box-sizing:border-box} body{margin:0;background:var(--cream);color:var(--ink);font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased} button,input,select{font:inherit} button{cursor:pointer} button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #89bb76;outline-offset:3px} .hidden{display:none!important}
+    .topbar{height:76px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 max(6%,calc((100vw - 1360px)/2));gap:20px}.brand{display:flex;align-items:center;gap:11px;text-decoration:none;color:var(--ink);font-weight:800;font-size:24px;letter-spacing:-1.2px}.brand-mark{width:34px;height:34px;background:var(--deep);color:var(--lime);border-radius:11px;display:grid;place-items:center;font-size:21px;letter-spacing:-2px}.top-note{font-size:13px;color:#52665a;display:flex;align-items:center;gap:9px}.dot{height:8px;width:8px;border-radius:50%;background:#5caa6a;box-shadow:0 0 0 4px #e0efda}
+    main{max-width:1360px;margin:auto;padding:64px 6% 80px}.intro{display:flex;justify-content:space-between;align-items:end;gap:36px;margin-bottom:38px}.eyebrow{text-transform:uppercase;letter-spacing:.16em;font-size:11px;font-weight:800;color:#568065;display:flex;align-items:center;gap:10px}.eyebrow:before{content:"";width:26px;height:2px;background:#7aa77c}.intro h1{font-size:clamp(38px,5vw,65px);letter-spacing:-.055em;line-height:1.03;margin:18px 0 15px;max-width:780px;font-weight:680}.intro h1 em{font-style:normal;color:#4c8060}.intro p{color:var(--muted);font-size:16px;line-height:1.7;max-width:570px;margin:0}.intro-aside{max-width:270px;color:#687b6e;font-size:13px;line-height:1.6;border-left:2px solid #c9ddc5;padding-left:18px;margin-bottom:4px}
+    .layout{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(300px,.85fr);gap:20px;align-items:start}.stack{display:grid;gap:20px}.card{background:var(--white);border:1px solid var(--line);border-radius:20px;padding:28px;box-shadow:0 8px 28px #24492b08}.card-head{display:flex;align-items:flex-start;gap:15px;margin-bottom:22px}.icon{width:43px;height:43px;border-radius:13px;display:grid;place-items:center;background:#edf4e7;color:#347450;flex:none}.icon svg{width:21px;height:21px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}.card-head h2{font-size:20px;letter-spacing:-.03em;margin:0 0 5px}.card-head p{font-size:13px;line-height:1.5;color:var(--muted);margin:0}.step{margin-left:auto;font-size:10px;font-weight:800;letter-spacing:.12em;color:#8c9d8d;white-space:nowrap;padding-top:4px}
+    .file-zone{border:1.5px dashed #cbd9c9;border-radius:15px;background:#fafcf8;padding:27px;text-align:center}.file-symbol{font-size:22px;color:#4e8764;margin-bottom:8px}.file-zone strong{display:block;font-size:15px;margin-bottom:5px}.hint{color:#7a897c;font-size:12px;line-height:1.6}.actions{display:flex;align-items:center;flex-wrap:wrap;gap:9px;margin-top:18px}.file-zone .actions{justify-content:center}.btn{border:1px solid transparent;border-radius:10px;padding:11px 16px;font-weight:700;font-size:13px;line-height:1.2;transition:background .15s,transform .15s}.btn:hover:not(:disabled){transform:translateY(-1px)}.primary{background:var(--deep);color:white}.primary:hover:not(:disabled){background:#245b40}.secondary{background:#f2f6ef;color:#264c36;border-color:#e1e9dd}.secondary:hover:not(:disabled){background:#e6f0e2}.quiet{background:white;color:#5f7065;border-color:var(--line)}.quiet:hover:not(:disabled){background:#f6f9f5}.btn:disabled{opacity:.48;cursor:not-allowed}.file-info{font-size:13px;color:#5e7364;line-height:1.5;overflow-wrap:anywhere}.file-info:empty{display:none}.file-zone .file-info{margin-top:13px}.resume{display:block;margin:18px 0 0;font-size:12px;font-weight:700;color:#536a5b}.resume select{display:block;margin-top:8px;width:100%}
+    input[type=url],select{width:100%;min-width:0;border:1px solid #d9e3d9;border-radius:10px;padding:11px 12px;color:var(--ink);background:#fbfcfa;font-size:13px}input[type=url]:read-only{color:#62756a;background:#f5f8f4} input[type=checkbox]{accent-color:var(--green);width:16px;height:16px;flex:none}.check{display:flex;align-items:flex-start;gap:9px;font-size:12px;line-height:1.5;color:#52695a;margin-top:14px}.link-row{display:flex;gap:8px}.link-row input{flex:1}.label{display:block;margin:0 0 8px;font-size:11px;text-transform:uppercase;letter-spacing:.09em;font-weight:800;color:#7b8b7d}.share-card{background:var(--deep);color:white;border-color:var(--deep)}.share-card .card-head p,.share-card .hint{color:#b8cfbb}.share-card .icon{background:#315942;color:#d7efa8}.share-card .label{color:#b8cfbb}.share-card .link-row input{background:#244f38;border-color:#416b50;color:#edf7e8}.share-card .secondary{background:var(--lime);border-color:var(--lime);color:#173d2b}.share-card .file-info{color:#ddf0d3}.share-card .check{color:#d8e6d5}.share-card .rule{border-color:#446b50}.rule{border:0;border-top:1px solid #e8eee6;margin:20px 0}.verification{padding:12px 0 0;font-size:13px;line-height:1.6;overflow-wrap:anywhere}.verification:empty{display:none}
+    .status-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:22px}.status-label{color:#85938a;font-size:11px;text-transform:uppercase;letter-spacing:.08em;font-weight:800}.status-value{font-size:12px;font-weight:700;color:#52705b;overflow-wrap:anywhere;text-align:right}.progress{height:7px;background:#edf2eb;border-radius:10px;overflow:hidden;margin-top:10px}.progress-bar{height:100%;width:0;background:#74aa6d;border-radius:10px;transition:width .3s}.stats{display:flex;gap:25px;margin-top:13px}.stat{font-size:11px;color:#91a096}.stat .value{font-size:13px;font-weight:700;color:#526d59}.stat .label{font-size:10px;margin:2px 0 0;letter-spacing:0;text-transform:none;color:#91a096}.join-fields{display:grid;gap:10px}.join-fields .actions{margin-top:0}.join-help{margin:0 0 14px}.recover{margin-top:18px;padding-top:18px;border-top:1px solid #e8eee6}.recover .actions{margin-top:10px}
+    .foot{display:flex;justify-content:space-between;gap:18px;align-items:center;margin-top:26px;color:#87968a;font-size:12px}.foot p{margin:0;line-height:1.5} details{color:#718176;font-size:12px}summary{cursor:pointer;font-weight:650} .diagnostics{margin-top:24px}.log{margin-top:14px;font:11px/1.5 ui-monospace,Consolas,monospace;background:#f6f8f4;border:1px solid #e3eae1;border-radius:10px;padding:12px;max-height:180px;overflow:auto;overflow-wrap:anywhere}.error{color:#b3463e}.success{color:#337a4e}.warning{color:#aa7535}.info{color:#52705b}.advanced{margin-top:12px}.advanced label{display:flex;gap:8px;align-items:center;margin:10px 0}
+    @media(max-width:800px){.topbar{height:65px}.top-note{font-size:11px}.intro{display:block}.intro-aside{display:none}.layout{grid-template-columns:1fr}main{padding-top:43px}.intro h1{font-size:43px}.card{padding:22px}.foot{align-items:flex-start;flex-direction:column}} @media(max-width:420px){.top-note{display:none}.intro h1{font-size:37px}.card{padding:19px}.link-row{flex-direction:column}.stats{gap:15px}}
   </style>
 </head>
 <body>
-  <h1>WAllY — Fountain-Coded Transfer over WebTransport Datagrams</h1>
-
-  <div class="section">
-    <h2>Host (Sender)</h2>
-    <div class="stats" id="host-stats">
-      <div class="stat"><div class="value" id="host-status">Idle</div><div class="label">Status</div></div>
-      <div class="stat"><div class="value" id="host-sent">0</div><div class="label">Symbols Sent</div></div>
-      <div class="stat"><div class="value" id="host-throughput">-</div><div class="label">Avg Throughput (MiB/s)</div></div>
+  <header class="topbar"><a class="brand" href="/" aria-label="Wally, accueil"><span class="brand-mark" aria-hidden="true">w</span>wally<span style="color:#80a783">.</span></a><div class="top-note"><span class="dot"></span> Transfert de fichiers · Chrome sur ordinateur</div></header>
+  <main>
+    <section class="intro"><div><div class="eyebrow">Un lien, et c’est parti</div><h1>Vos fichiers vont<br><em>plus loin, ensemble.</em></h1><p>Envoyez un fichier, partagez le lien et reprenez votre transfert si la connexion s’interrompt.</p></div><div class="intro-aside">Pensé pour les fichiers jusqu’à 3 Go.<br>Gardez cette page ouverte pendant le transfert.</div></section>
+    <div class="layout">
+      <div class="stack">
+        <section class="card" aria-labelledby="send-title"><div class="card-head"><span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 16V4m-4 4 4-4 4 4M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg></span><div><h2 id="send-title">Envoyer un fichier</h2><p>Choisissez votre fichier pour créer un lien de partage.</p></div><span class="step">01 / ENVOI</span></div>
+          <div class="file-zone"><div class="file-symbol" aria-hidden="true">↗</div><strong>Un fichier à partager ?</strong><div class="hint">Choisissez un fichier sur votre ordinateur · Jusqu’à 3 Go</div><input type="file" id="file-input" class="hidden"><div class="actions"><button class="btn secondary" id="select-file-btn">Choisir un fichier</button><button class="btn primary hidden" id="start-transfer-btn">Créer le transfert →</button></div><div class="file-info" id="file-info" aria-live="polite"></div></div>
+          <label id="resume-label" class="resume hidden">Reprendre un transfert enregistré<select id="resume-select"><option value="">Nouveau transfert</option></select></label>
+          <div class="actions"><button class="btn quiet hidden" id="cancel-transfer-btn">Mettre en pause</button></div>
+          <div class="status-head"><span class="status-label">État de l’envoi</span><span id="host-status" hidden>Idle</span><span class="status-value" id="host-display" aria-live="polite">En attente</span></div><div class="progress" aria-hidden="true"><div class="progress-bar" id="host-progress"></div></div><div class="stats" id="host-stats"><div class="stat"><div class="value" id="host-sent">0</div><div class="label">symboles envoyés</div></div><div class="stat"><div class="value" id="host-throughput">—</div><div class="label">débit moyen · Mio/s</div></div></div>
+        </section>
+        <section class="card" aria-labelledby="receive-title"><div class="card-head"><span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 4v12m-4-4 4 4 4-4M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2"/></svg></span><div><h2 id="receive-title">Recevoir un fichier</h2><p>Vous avez reçu un lien ? Ouvrez-le ou collez-le ici.</p></div><span class="step">02 / RÉCEPTION</span></div>
+          <p class="hint join-help">Comparez d’abord le code affiché avec l’expéditeur par un autre moyen, puis confirmez-le dans l’encadré à droite.</p><div class="join-fields"><input type="url" id="join-url" placeholder="Coller un lien Wally" aria-label="Lien de transfert Wally"><div class="actions"><button class="btn primary" id="join-url-btn">Rejoindre avec ce lien →</button><button class="btn quiet" id="join-btn">Utiliser le lien ouvert</button></div></div>
+          <div class="file-info" id="guest-file-info" aria-live="polite"></div><div class="actions"><button class="btn primary hidden" id="save-file-btn">Enregistrer le fichier</button></div>
+          <div class="recover"><label id="recover-label" class="resume hidden">Fichiers reçus sur cet ordinateur<select id="recover-select"></select></label><div class="actions"><button class="btn secondary hidden" id="recover-file-btn">Enregistrer une copie</button><button class="btn quiet hidden" id="delete-recovered-btn">Supprimer la copie locale</button></div></div>
+          <div class="status-head"><span class="status-label">État de la réception</span><span id="guest-status" hidden>Idle</span><span class="status-value" id="guest-display" aria-live="polite">En attente</span></div><div class="progress" aria-hidden="true"><div class="progress-bar" id="guest-progress"></div></div><div class="stats" id="guest-stats"><div class="stat"><div class="value" id="guest-fed">0</div><div class="label">symboles reçus</div></div><div class="stat"><div class="value" id="guest-overhead">—</div><div class="label">surcoût de transfert</div></div></div>
+        </section>
+      </div>
+      <aside class="stack"><section class="card share-card" aria-labelledby="share-title"><div class="card-head"><span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1 0l2-2A5 5 0 0 0 12 4l-1 1M14 11a5 5 0 0 0-7.1 0l-2 2A5 5 0 0 0 12 20l1-1"/></svg></span><div><h2 id="share-title">Votre lien de partage</h2><p>Il apparaît dès que vous créez un transfert.</p></div></div><label class="label" for="room-url">Lien du transfert</label><div class="link-row"><input type="url" id="room-url" readonly placeholder="Votre lien apparaîtra ici"><button class="btn secondary" id="copy-btn">Copier</button></div><p class="hint">Ce lien contient un secret. Partagez-le uniquement avec la personne destinataire.</p><hr class="rule"><span class="label">Vérification du lien</span><div class="hint">Comparez le code avec votre correspondant par un autre moyen.</div><div class="verification file-info" id="verification-code" aria-live="polite"></div><label class="check"><input type="checkbox" id="verify-code"> J’ai comparé le code avec l’expéditeur par un autre moyen.</label></section>
+      <section class="card"><div class="card-head"><span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6l-8-3Z"/><path d="m9 12 2 2 4-4"/></svg></span><div><h2>Un transfert serein</h2><p>Quelques points utiles avant de commencer.</p></div></div><p class="hint">En cas de coupure, conservez le fichier d’origine et les données du site dans Chrome pour pouvoir reprendre.</p><p class="hint">Le chiffrement est expérimental et n’a pas encore été audité. Évitez les fichiers sensibles pendant les essais.</p></section></aside>
     </div>
-    <input type="file" id="file-input" class="hidden">
-    <button id="select-file-btn">Select File</button>
-    <label id="resume-label" class="hidden">Resume: <select id="resume-select"><option value="">New transfer</option></select></label>
-    <button id="start-transfer-btn" class="hidden">Start Transfer</button>
-    <button id="cancel-transfer-btn" class="hidden">Pause transfer</button>
-    <label><input type="checkbox" id="webtransport-only"> WebTransport only (no fallback)</label>
-    <div class="file-info" id="file-info"></div>
-    <div class="progress"><div class="progress-bar" id="host-progress" style="width:0%"></div></div>
-  </div>
-
-  <div class="section">
-    <h2>Guest (Receiver)</h2>
-    <div class="stats" id="guest-stats">
-      <div class="stat"><div class="value" id="guest-status">Idle</div><div class="label">Status</div></div>
-      <div class="stat"><div class="value" id="guest-fed">0</div><div class="label">Symbols Fed</div></div>
-      <div class="stat"><div class="value" id="guest-overhead">-</div><div class="label">Overhead (x)</div></div>
-    </div>
-    <button id="join-btn">Join Room (via link)</button>
-    <label>Simulated loss: <input type="range" id="loss-slider" min="0" max="30" value="0"> <span id="loss-value">0%</span></label>
-    <div class="file-info" id="guest-file-info"></div>
-    <button id="save-file-btn" class="hidden">💾 Save file</button>
-    <label id="recover-label" class="hidden">Received files: <select id="recover-select"></select></label>
-    <button id="recover-file-btn" class="hidden">Save a recovered file</button>
-    <button id="delete-recovered-btn" class="hidden">Delete stored copy</button>
-    <div class="progress"><div class="progress-bar" id="guest-progress" style="width:0%"></div></div>
-  </div>
-
-  <div class="section">
-    <h2>Room &amp; Logging</h2>
-    <div class="file-info">
-      <label>Room URL:</label>
-      <input type="url" id="room-url" readonly>
-      <button id="copy-btn">Copy</button>
-    </div>
-    <p class="warning">The link contains a secret: share it only with the intended recipient.</p>
-    <div class="file-info" id="verification-code"></div>
-    <label><input type="checkbox" id="verify-code"> I compared the code with the sender using a separate channel</label>
-    <input type="url" id="join-url" placeholder="Enter room URL" class="hidden">
-    <button id="join-url-btn" class="hidden">Join</button>
-    <div class="log" id="log"></div>
-  </div>
+    <details class="diagnostics"><summary>Options et journal de diagnostic</summary><div class="advanced"><label><input type="checkbox" id="webtransport-only"> WebTransport uniquement</label><label for="loss-slider">Simulation de perte : <input type="range" id="loss-slider" min="0" max="30" value="0"> <span id="loss-value">0%</span></label></div><div class="log" id="log" role="log" aria-label="Journal de diagnostic"></div></details>
+    <footer class="foot"><p>Wally · Partage de fichiers en cours d’expérimentation</p><p>Conçu pour Chrome sur ordinateur</p></footer>
+  </main>
 
   <script type="module">
     import { WallySender, WallyReceiver, loadWASM } from "./client.js";
@@ -143,6 +54,17 @@
     const logEl = document.getElementById("log");
     const hostStatusEl = document.getElementById("host-status");
     const guestStatusEl = document.getElementById("guest-status");
+    function displayStatus(source, target) {
+      const translate = value => {
+        const fixed = { "Idle": "En attente", "Connecting...": "Connexion…", "Sending...": "Envoi en cours…", "Receiving...": "Réception en cours…", "Complete": "Terminé", "Complete!": "Terminé !", "Failed": "Échec — consultez le journal", "Paused": "En pause", "Pausing...": "Mise en pause…", "Paused — reconnect to resume": "En pause — reconnectez-vous pour reprendre", "Paused locally — receiver not confirmed": "Pause locale — destinataire non confirmé", "Result unknown — confirmation not received": "Résultat inconnu — confirmation non reçue", "Waiting for receiver confirmation...": "En attente de la confirmation du destinataire…", "Assembling final file...": "Préparation du fichier…" };
+        return fixed[value] ?? value.replace(/^Checking file (\d+)%$/, "Vérification du fichier : $1 %").replace(/^Sending \(wave (\d+)\/(\d+)\)$/, "Envoi : bloc $1 / $2").replace(/^Receiving\.\.\. \((\d+)\/(\d+) waves\)$/, "Réception : bloc $1 / $2");
+      };
+      const update = () => { target.textContent = translate(source.textContent); };
+      new MutationObserver(update).observe(source, { childList: true, characterData: true, subtree: true });
+      update();
+    }
+    displayStatus(hostStatusEl, document.getElementById("host-display"));
+    displayStatus(guestStatusEl, document.getElementById("guest-display"));
     const hostSentEl = document.getElementById("host-sent");
     const hostThroughputEl = document.getElementById("host-throughput");
     const guestFedEl = document.getElementById("guest-fed");
@@ -229,8 +151,7 @@
       log("WebTransport not supported — falling back to WebRTC DataChannels", "info");
     }
 
-    // Guide user to accept self-signed cert first
-    log("If this is your first time, visit https://localhost:4433 to accept the self-signed certificate");
+    if (location.hostname === "localhost" || location.hostname === "127.0.0.1") log("Le relais local peut nécessiter l’acceptation de son certificat.");
 
     function log(msg, type = "info") {
       const ts = new Date().toLocaleTimeString();
@@ -244,7 +165,7 @@
     function showVerificationCode(code, role) {
       if (shownVerificationCode !== code) verifyCode.checked = false;
       shownVerificationCode = code;
-      verificationCodeEl.textContent = `Compare this code with the ${role} using a separate channel: ${code}`;
+      verificationCodeEl.textContent = `Code de vérification : ${code}`;
     }
 
     async function getCheckpointStore(role) {
@@ -262,7 +183,7 @@
       if (!HAS_WEBTRANSPORT || !window.indexedDB || !window.showSaveFilePicker) return;
       senderSessions = new Map((await (await getCheckpointStore("sender")).listSessions()).filter(s => s.value?.role === "sender" && typeof s.value.secret === "string").map(s => [s.id, s.value]));
       const selected = resumeSelect.value;
-      resumeSelect.replaceChildren(new Option("New transfer", ""));
+      resumeSelect.replaceChildren(new Option("Nouveau transfert", ""));
       for (const [id, s] of senderSessions) resumeSelect.add(new Option(`${s.meta.filename} — ${new Date(s.createdAt).toLocaleString()}`, id));
       if (senderSessions.has(selected)) resumeSelect.value = selected;
       resumeLabel.classList.toggle("hidden", senderSessions.size === 0);
@@ -403,12 +324,12 @@
 
     joinBtn.addEventListener("click", async () => {
       try { await joinFromUrl(window.location.href); }
-      catch (e) { log(`Receive error: ${e.message}`, "error"); guestStatusEl.textContent = "Failed"; guestStatusEl.className = "error"; }
+      catch (e) { log(`Receive error: ${e.message}`, "error"); guestFileInfoEl.textContent = `Impossible de rejoindre : ${e.message}`; guestStatusEl.textContent = "Failed"; guestStatusEl.className = "error"; }
     });
 
     joinUrlBtn.addEventListener("click", async () => {
       try { await joinFromUrl(joinUrlInput.value); }
-      catch (e) { log(`Receive error: ${e.message}`, "error"); guestStatusEl.textContent = "Failed"; guestStatusEl.className = "error"; }
+      catch (e) { log(`Receive error: ${e.message}`, "error"); guestFileInfoEl.textContent = `Impossible de rejoindre : ${e.message}`; guestStatusEl.textContent = "Failed"; guestStatusEl.className = "error"; }
     });
 
     async function joinFromUrl(value) {
@@ -417,6 +338,7 @@
       const match = /^#wally3\.([0-9a-f]{32})\.([0-9a-f]{64})$/.exec(url.hash);
       const id = url.searchParams.get("room");
       if (url.origin !== window.location.origin || !id || !match) throw new Error("Invalid or unsupported secure transfer link");
+      guestFileInfoEl.textContent = "";
       roomId = id;
       showVerificationCode(await transferFingerprint(match[1], match[2]), "sender");
       if (!verifyCode.checked) throw new Error("Compare the verification code with the sender, then confirm it before joining");
@@ -519,10 +441,27 @@
        }
     }
 
-    copyBtn.addEventListener("click", () => {
-      roomUrlEl.select();
-      navigator.clipboard.writeText(roomUrlEl.value);
-      log("Room URL copied to clipboard");
+    joinUrlInput.addEventListener("input", async () => {
+      try {
+        const url = new URL(joinUrlInput.value, window.location.origin);
+        const match = /^#wally3\.([0-9a-f]{32})\.([0-9a-f]{64})$/.exec(url.hash);
+        if (url.origin === window.location.origin && url.searchParams.get("room") && match) {
+          showVerificationCode(await transferFingerprint(match[1], match[2]), "sender");
+        }
+      } catch { /* Wait for a complete link. */ }
+    });
+
+    copyBtn.addEventListener("click", async () => {
+      if (!roomUrlEl.value) { log("Créez d’abord un transfert pour obtenir un lien.", "warning"); return; }
+      try {
+        await navigator.clipboard.writeText(roomUrlEl.value);
+        copyBtn.textContent = "Copié !";
+        setTimeout(() => { copyBtn.textContent = "Copier"; }, 2500);
+        log("Lien copié.");
+      } catch {
+        roomUrlEl.select();
+        log("Sélectionnez le lien et copiez-le avec Ctrl+C.", "warning");
+      }
     });
 
     // Auto-join if ?room=<id> in URL
