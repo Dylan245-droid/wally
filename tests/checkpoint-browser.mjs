@@ -50,7 +50,14 @@ try {
     await new Promise(resolve => frame.onload=resolve);
     const win=frame.contentWindow, doc=frame.contentDocument;
     const waitFor=async (fn, label) => {
-      for (let i=0; i<(capacity ? 144000 : 1200); i++) { const result=await fn(); if (result) return result; await new Promise(r=>setTimeout(r,50)); }
+      for (let i=0; i<(capacity ? 6000 : 1200); i++) {
+        const result=await fn(); if (result) return result;
+        const host=doc.getElementById('host-status').textContent;
+        const guest=doc.getElementById('guest-status').textContent;
+        if (host === 'Failed' || guest === 'Failed') throw new Error('UI failed while waiting for '+label+' / '+host+' / '+guest+' / '+doc.getElementById('log').textContent.slice(-1000));
+        if (capacity && i && i%600 === 0) await fetch('/progress',{method:'POST',body:'waiting for '+label+' / '+host+' / '+guest});
+        await new Promise(r=>setTimeout(r,50));
+      }
       throw new Error('UI timeout: '+label+' / '+doc.getElementById('host-status').textContent+' / '+doc.getElementById('guest-status').textContent);
     };
     const sendStore=await CheckpointStore.open('wally-sender-checkpoints-v1');
