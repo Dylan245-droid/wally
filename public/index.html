@@ -93,8 +93,9 @@
     </div>
     <input type="file" id="file-input" class="hidden">
     <button id="select-file-btn">Select File</button>
+    <label id="resume-label" class="hidden">Resume: <select id="resume-select"><option value="">New transfer</option></select></label>
     <button id="start-transfer-btn" class="hidden">Start Transfer</button>
-    <button id="cancel-transfer-btn" class="hidden">Cancel transfer</button>
+    <button id="cancel-transfer-btn" class="hidden">Pause transfer</button>
     <label><input type="checkbox" id="webtransport-only"> WebTransport only (no fallback)</label>
     <div class="file-info" id="file-info"></div>
     <div class="progress"><div class="progress-bar" id="host-progress" style="width:0%"></div></div>
@@ -111,6 +112,9 @@
     <label>Simulated loss: <input type="range" id="loss-slider" min="0" max="30" value="0"> <span id="loss-value">0%</span></label>
     <div class="file-info" id="guest-file-info"></div>
     <button id="save-file-btn" class="hidden">💾 Save file</button>
+    <label id="recover-label" class="hidden">Received files: <select id="recover-select"></select></label>
+    <button id="recover-file-btn" class="hidden">Save a recovered file</button>
+    <button id="delete-recovered-btn" class="hidden">Delete stored copy</button>
     <div class="progress"><div class="progress-bar" id="guest-progress" style="width:0%"></div></div>
   </div>
 
@@ -121,6 +125,9 @@
       <input type="url" id="room-url" readonly>
       <button id="copy-btn">Copy</button>
     </div>
+    <p class="warning">The link contains a secret: share it only with the intended recipient.</p>
+    <div class="file-info" id="verification-code"></div>
+    <label><input type="checkbox" id="verify-code"> I compared the code with the sender using a separate channel</label>
     <input type="url" id="join-url" placeholder="Enter room URL" class="hidden">
     <button id="join-url-btn" class="hidden">Join</button>
     <div class="log" id="log"></div>
@@ -129,6 +136,9 @@
   <script type="module">
     import { WallySender, WallyReceiver, loadWASM } from "./client.js";
     import { WallyWebRTCSender, WallyWebRTCReceiver } from "./webrtc.js";
+    import { CheckpointStore } from "./checkpoint-store.js";
+    import { newTransferId } from "./shared/frames.js";
+    import { SecureTransfer, newTransferSecret, transferFingerprint } from "./shared/secure-transfer.js";
 
     const logEl = document.getElementById("log");
     const hostStatusEl = document.getElementById("host-status");
@@ -147,11 +157,20 @@
     // the blob URL alive and offer a visible, tap-based Save button.
     let saveUrl = null;
     let saveName = "file.bin";
+    let saveAction = null;
     saveFileBtnHelper(); // defined below; wires the button
 
     function saveFileBtnHelper() {
       const btn = document.getElementById("save-file-btn");
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
+        if (saveAction) {
+          try {
+            const handle = await window.showSaveFilePicker({ suggestedName: saveName });
+            await saveAction(handle);
+            log(`Saved ${saveName}`);
+          } catch (e) { if (e.name !== "AbortError") log(`Save failed: ${e.message}`, "error"); }
+          return;
+        }
         if (!saveUrl) return;
         const a = document.createElement("a");
         a.href = saveUrl;
@@ -163,9 +182,17 @@
       });
     }
     const roomUrlEl = document.getElementById("room-url");
+    const verificationCodeEl = document.getElementById("verification-code");
+    const verifyCode = document.getElementById("verify-code");
     const selectFileBtn = document.getElementById("select-file-btn");
     const startTransferBtn = document.getElementById("start-transfer-btn");
     const cancelTransferBtn = document.getElementById("cancel-transfer-btn");
+    const resumeLabel = document.getElementById("resume-label");
+    const resumeSelect = document.getElementById("resume-select");
+    const recoverLabel = document.getElementById("recover-label");
+    const recoverSelect = document.getElementById("recover-select");
+    const recoverFileBtn = document.getElementById("recover-file-btn");
+    const deleteRecoveredBtn = document.getElementById("delete-recovered-btn");
     const fileInput = document.getElementById("file-input");
     const lossSlider = document.getElementById("loss-slider");
     const lossValueEl = document.getElementById("loss-value");
@@ -178,6 +205,11 @@
     let sender = null;
     let receiver = null;
     let roomId = null;
+    let senderStore = null;
+    let receiverStore = null;
+    let senderSessions = new Map();
+    let receiverSessions = new Map();
+    let shownVerificationCode = null;
 
     const WT_SERVER =
       location.hostname === "localhost" || location.hostname === "127.0.0.1"
@@ -209,6 +241,54 @@
       logEl.scrollTop = logEl.scrollHeight;
     }
 
+    function showVerificationCode(code, role) {
+      if (shownVerificationCode !== code) verifyCode.checked = false;
+      shownVerificationCode = code;
+      verificationCodeEl.textContent = `Compare this code with the ${role} using a separate channel: ${code}`;
+    }
+
+    async function getCheckpointStore(role) {
+      if (role === "sender") return senderStore ??= await CheckpointStore.open("wally-sender-checkpoints-v1");
+      return receiverStore ??= await CheckpointStore.open("wally-receiver-checkpoints-v1");
+    }
+
+    async function requestPersistentStorage() {
+      if (navigator.storage?.persist && !await navigator.storage.persist()) {
+        log("Browser storage may be removed under storage pressure; do not clear site data during a transfer.", "warning");
+      }
+    }
+
+    async function refreshCheckpoints() {
+      if (!HAS_WEBTRANSPORT || !window.indexedDB || !window.showSaveFilePicker) return;
+      senderSessions = new Map((await (await getCheckpointStore("sender")).listSessions()).filter(s => s.value?.role === "sender" && typeof s.value.secret === "string").map(s => [s.id, s.value]));
+      const selected = resumeSelect.value;
+      resumeSelect.replaceChildren(new Option("New transfer", ""));
+      for (const [id, s] of senderSessions) resumeSelect.add(new Option(`${s.meta.filename} — ${new Date(s.createdAt).toLocaleString()}`, id));
+      if (senderSessions.has(selected)) resumeSelect.value = selected;
+      resumeLabel.classList.toggle("hidden", senderSessions.size === 0);
+      receiverSessions = new Map((await (await getCheckpointStore("receiver")).listSessions()).filter(s => s.value?.role === "receiver" && s.value.complete).map(s => [s.id, s.value]));
+      recoverSelect.replaceChildren();
+      for (const [id, s] of receiverSessions) recoverSelect.add(new Option(`${s.meta.filename} — ${new Date(s.createdAt).toLocaleString()}`, id));
+      for (const element of [recoverLabel, recoverFileBtn, deleteRecoveredBtn]) element.classList.toggle("hidden", receiverSessions.size === 0);
+    }
+
+    recoverFileBtn.addEventListener("click", async () => {
+      const id = recoverSelect.value;
+      const session = receiverSessions.get(id);
+      if (!session) return;
+      try {
+        const handle = await window.showSaveFilePicker({ suggestedName: session.meta.filename });
+        await (await getCheckpointStore("receiver")).saveCompletedFile(id, handle);
+        log(`Saved ${session.meta.filename}`);
+      } catch (e) { if (e.name !== "AbortError") log(`Save failed: ${e.message}`, "error"); }
+    });
+    deleteRecoveredBtn.addEventListener("click", async () => {
+      const id = recoverSelect.value;
+      if (!id) return;
+      try { await (await getCheckpointStore("receiver")).removeTransfer(id); await refreshCheckpoints(); }
+      catch (e) { log(`Could not delete stored copy: ${e.message}`, "error"); }
+    });
+
     lossSlider.addEventListener("input", () => {
       lossValueEl.textContent = `${lossSlider.value}%`;
     });
@@ -231,15 +311,26 @@
       hostStatusEl.textContent = "Connecting...";
 
       try {
-        // Create room via HTTP API
-        const roomRes = await fetch(`${HTTP_SERVER}/api/rooms`, { method: "POST" });
-        const roomData = await roomRes.json();
-        roomId = roomData.roomId;
-        const roomUrl = `${window.location.origin}?room=${roomId}`;
+        if (!HAS_WEBTRANSPORT) throw new Error("Secure resumable transfers require desktop Chrome with WebTransport");
+        const resumeId = HAS_WEBTRANSPORT ? resumeSelect.value : "";
+        const resume = resumeId ? senderSessions.get(resumeId) : null;
+        if (resumeId && !resume) throw new Error("Saved transfer was not found");
+        if (resume) roomId = resume.roomId;
+        else {
+          const roomRes = await fetch(`${HTTP_SERVER}/api/rooms`, { method: "POST" });
+          if (!roomRes.ok) throw new Error("Could not create room");
+          const roomData = await roomRes.json();
+          roomId = roomData.roomId;
+        }
+        const transferId = resumeId || newTransferId();
+        const secret = resume?.secret ?? newTransferSecret();
+        const secure = await SecureTransfer.create({ id: transferId, secret, role: "sender" });
+        const roomUrl = `${window.location.origin}?room=${encodeURIComponent(roomId)}#wally3.${transferId}.${secret}`;
         roomUrlEl.value = roomUrl;
+        showVerificationCode(await transferFingerprint(transferId, secret), "recipient");
 
         sender = new SenderClass({
-          filename: selectedFile.name,
+          filename: resume?.meta.filename ?? selectedFile.name,
           symbolSize: 4096,
           budget: 10000,
           onLog: (m) => log(m),
@@ -258,35 +349,36 @@
               hostProgressEl.style.width = `${frac * 100}%`;
             }
           },
+          ...(HAS_WEBTRANSPORT ? {
+            secure,
+            checkpoint: { store: await getCheckpointStore("sender"), roomId, transferId, secret, resume: Boolean(resumeId) },
+            onPreparationProgress: p => { hostStatusEl.textContent = `Checking file ${Math.floor(100 * p.completedBytes / p.totalBytes)}%`; },
+            onStatus: status => { if (status === "waiting-for-confirmation") hostStatusEl.textContent = "Waiting for receiver confirmation..."; },
+          } : {}),
           ...(HAS_WEBTRANSPORT ? {} : { signalingUrl: HTTP_SERVER, roomId }),
         });
 
         await loadWASM();
 
         if (HAS_WEBTRANSPORT) {
+          await requestPersistentStorage();
           await sender.connect(WT_SERVER, roomId);
           cancelTransferBtn.classList.remove("hidden");
           hostStatusEl.textContent = "Sending...";
           hostStatusEl.className = "info";
-          await sender.sendPayload(selectedFile);
-
-          hostStatusEl.textContent = "Waiting for DONE...";
-          // The sender's background reader flags DONE when the receiver confirms.
-          const doneDeadline = Date.now() + 60000;
-          while (!sender.done && Date.now() < doneDeadline) {
-            sender.checkCancelled();
-            await new Promise((resolve) => setTimeout(resolve, 250));
-          }
-          if (sender.done) {
+          const result = await sender.sendPayload(selectedFile);
+          if (result.confirmed) {
             log("Receiver confirmed completion (DONE)");
             hostStatusEl.textContent = "Complete";
             hostStatusEl.className = "success";
+            try { await (await getCheckpointStore("sender")).removeTransfer(sender.transferId); }
+            catch (e) { log(`Transfer completed, but its local checkpoint could not be removed: ${e.message}`, "warning"); }
           } else {
             log("Timeout waiting for DONE confirmation");
             hostStatusEl.textContent = "Result unknown — confirmation not received";
             hostStatusEl.className = "error";
           }
-          if (sender.done) hostProgressEl.style.width = "100%";
+          if (result.confirmed) hostProgressEl.style.width = "100%";
         } else {
           // WebRTC mode
           const payload = new Uint8Array(await selectedFile.arrayBuffer());
@@ -297,39 +389,46 @@
         }
       } catch (e) {
         log(`Error: ${e.message}`, "error");
-        hostStatusEl.textContent = e.name === "AbortError" ? "Cancelled" : "Failed";
+        hostStatusEl.textContent = e.name === "AbortError" ? (sender?.pauseAcknowledged ? "Paused" : "Paused locally — receiver not confirmed") : "Failed";
         hostStatusEl.className = "error";
       } finally {
+        if (HAS_WEBTRANSPORT && sender) await sender.close();
+        refreshCheckpoints().catch(e => log(`Checkpoint list unavailable: ${e.message}`, "error"));
         cancelTransferBtn.classList.add("hidden");
         startTransferBtn.disabled = false;
       }
     });
 
-    cancelTransferBtn.addEventListener("click", () => sender?.cancel());
+    cancelTransferBtn.addEventListener("click", () => sender?.pause());
 
     joinBtn.addEventListener("click", async () => {
-      const urlParams = new URLSearchParams(window.location.search);
-      roomId = urlParams.get("room");
-      if (!roomId) {
-        log("No room ID in URL — paste a share link or create a room first");
-        return;
-      }
-      await startReceiver(roomId);
+      try { await joinFromUrl(window.location.href); }
+      catch (e) { log(`Receive error: ${e.message}`, "error"); guestStatusEl.textContent = "Failed"; guestStatusEl.className = "error"; }
     });
 
     joinUrlBtn.addEventListener("click", async () => {
-      const url = new URL(joinUrlInput.value);
-      roomId = url.searchParams.get("room");
-      if (!roomId) {
-        log("Invalid room URL");
-        return;
-      }
-      await startReceiver(roomId);
+      try { await joinFromUrl(joinUrlInput.value); }
+      catch (e) { log(`Receive error: ${e.message}`, "error"); guestStatusEl.textContent = "Failed"; guestStatusEl.className = "error"; }
     });
 
-    async function startReceiver(roomId) {
+    async function joinFromUrl(value) {
+      if (!HAS_WEBTRANSPORT) throw new Error("Secure resumable transfers require desktop Chrome with WebTransport");
+      const url = new URL(value, window.location.origin);
+      const match = /^#wally3\.([0-9a-f]{32})\.([0-9a-f]{64})$/.exec(url.hash);
+      const id = url.searchParams.get("room");
+      if (url.origin !== window.location.origin || !id || !match) throw new Error("Invalid or unsupported secure transfer link");
+      roomId = id;
+      showVerificationCode(await transferFingerprint(match[1], match[2]), "sender");
+      if (!verifyCode.checked) throw new Error("Compare the verification code with the sender, then confirm it before joining");
+      const secure = await SecureTransfer.create({ id: match[1], secret: match[2], role: "receiver" });
+      await startReceiver(roomId, secure);
+    }
+
+    async function startReceiver(roomId, secure) {
       const loss = parseInt(lossSlider.value) / 100;
       guestStatusEl.textContent = "Connecting...";
+      if (HAS_WEBTRANSPORT) await requestPersistentStorage();
+      const store = HAS_WEBTRANSPORT ? await getCheckpointStore("receiver") : null;
 
       receiver = new ReceiverClass({
         loss,
@@ -337,6 +436,7 @@
         onProgress: (p) => {
           guestFedEl.textContent = (p.fed ?? 0).toFixed(0);
         },
+        onPaused: () => { guestStatusEl.textContent = "Pausing..."; guestStatusEl.className = "warning"; },
         onResult: (r) => {
           guestStatusEl.textContent = "Complete!";
           guestStatusEl.className = "success";
@@ -345,8 +445,18 @@
           const mbps = (r.mbps ?? 0).toFixed(2);
           guestOverheadEl.textContent = `${oh.toFixed(3)}x`;
           guestProgressEl.style.width = "100%";
-          log(`Decoded ${r.payload.length} bytes (overhead ${oh.toFixed(3)}x)`);
-          guestFileInfoEl.textContent = `Received: ${r.meta.filename} (${(r.payload.length / 1048576).toFixed(2)} MB)`;
+          log(`Decoded ${r.meta.payloadLength} bytes (overhead ${oh.toFixed(3)}x)`);
+          guestFileInfoEl.textContent = `Received: ${r.meta.filename} (${(r.meta.payloadLength / 1048576).toFixed(2)} MB)`;
+
+          if (r.saveTo) {
+            saveName = r.meta.filename;
+            saveAction = r.saveTo;
+            const btn = document.getElementById("save-file-btn");
+            btn.textContent = `💾 Save ${saveName}`;
+            btn.classList.remove("hidden");
+            refreshCheckpoints().catch(e => log(`Checkpoint list unavailable: ${e.message}`, "error"));
+            return;
+          }
 
           // Attempt auto-download (desktop usually allows it), but keep the
           // blob URL alive and show the Save button for mobile Chrome where
@@ -364,7 +474,7 @@
           a.click();
           a.remove();
         },
-        ...(HAS_WEBTRANSPORT ? {} : { signalingUrl: HTTP_SERVER, roomId }),
+        ...(HAS_WEBTRANSPORT ? { secure, checkpoint: { store, roomId } } : { signalingUrl: HTTP_SERVER, roomId }),
       });
 
        await loadWASM();
@@ -396,8 +506,11 @@
            }
          }, 200);
 
-         await receiver.receiveLoop();
-         clearInterval(progressInterval);
+         try {
+           const outcome = await receiver.receiveLoop();
+           if (outcome?.paused) guestStatusEl.textContent = "Paused — reconnect to resume";
+         }
+         finally { clearInterval(progressInterval); }
        } else {
          // WebRTC mode — receiver invokes onResult internally on decode
          guestStatusEl.textContent = "Waiting for host...";
@@ -417,8 +530,13 @@
       const urlParams = new URLSearchParams(window.location.search);
       if (urlParams.get("room")) {
         log("Found room ID in URL — ready to join");
+        const match = /^#wally3\.([0-9a-f]{32})\.([0-9a-f]{64})$/.exec(window.location.hash);
+        if (match) transferFingerprint(match[1], match[2]).then(code => {
+          showVerificationCode(code, "sender");
+        }).catch(e => log(`Verification code unavailable: ${e.message}`, "error"));
       }
       log("WAllY client loaded. This demo requires Chrome/Edge (WebTransport support).");
+      refreshCheckpoints().catch(e => log(`Checkpoint list unavailable: ${e.message}`, "error"));
     });
   </script>
 </body>

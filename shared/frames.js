@@ -40,6 +40,8 @@ export const TRANSFER_ENVELOPE_SIZE = 17;
 export const FRAME_TRANSFER = 0x09;
 export const FRAME_META_ACK = 0x0a;
 export const FRAME_DONE_ACK = 0x0b;
+export const FRAME_PAUSE = 0x0d;
+export const FRAME_PAUSE_ACK = 0x0e;
 export const FRAGMENT_MAX_PAYLOAD = MAX_DATAGRAM_SIZE - FRAGMENT_HEADER_SIZE - TRANSFER_ENVELOPE_SIZE;
 
 // Maximum symbol size we can send without fragmentation.
@@ -108,14 +110,15 @@ export function decodeFragment(data) {
 
 // Only the canonical fragmentation layout emitted by encodeFragment is valid.
 // Validate before allocating or changing receiver state.
-export function validFragment(data, symbolSize) {
+export function validFragment(data, symbolSize, maxPayload = FRAGMENT_MAX_PAYLOAD) {
   if (data.length < FRAGMENT_HEADER_SIZE || data.length > MAX_DATAGRAM_SIZE ||
-      data[0] !== FRAME_FRAGMENT || !Number.isSafeInteger(symbolSize) || symbolSize <= 0) return null;
+      data[0] !== FRAME_FRAGMENT || !Number.isSafeInteger(symbolSize) || symbolSize <= 0 ||
+      !Number.isSafeInteger(maxPayload) || maxPayload <= 0 || maxPayload > FRAGMENT_MAX_PAYLOAD) return null;
   const frag = decodeFragment(data);
-  const total = Math.ceil(symbolSize / FRAGMENT_MAX_PAYLOAD);
+  const total = Math.ceil(symbolSize / maxPayload);
   if (frag.nseq !== total || frag.seq >= total ||
-      frag.offset !== frag.seq * FRAGMENT_MAX_PAYLOAD ||
-      frag.payload.length !== Math.min(FRAGMENT_MAX_PAYLOAD, symbolSize - frag.offset)) return null;
+      frag.offset !== frag.seq * maxPayload ||
+      frag.payload.length !== Math.min(maxPayload, symbolSize - frag.offset)) return null;
   return frag;
 }
 
@@ -128,7 +131,8 @@ export function validMeta(meta) {
       typeof meta.checksumHex !== 'string' ||
       !Number.isSafeInteger(meta.budget) || meta.budget <= 0 || meta.budget > 0xffffffff) return false;
   if (meta.mode === 'waves') {
-    return meta.symbolSize === WAVE_SYMBOL_SIZE && meta.k === WAVE_K &&
+    return (meta.resumable === undefined || (meta.resumable === true && /^[0-9a-f]{64}$/.test(meta.manifestRoot))) &&
+      meta.symbolSize === WAVE_SYMBOL_SIZE && meta.k === WAVE_K &&
       meta.waveLen === WAVE_SYMBOL_SIZE * WAVE_K &&
       meta.totalWaves === Math.ceil(meta.payloadLength / meta.waveLen) &&
       meta.totalWaves * WAVE_K <= 0x100000000;
@@ -225,6 +229,7 @@ export function encodeWaveHeader(info) {
       k: info.k,
       symbolSize: info.symbolSize,
       checksum: info.checksum,
+      hash: info.hash,
     })
   );
   const buf = new Uint8Array(1 + json.length);

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import init, { Fountain } from '../pkg/orbit_wasm.js';
 import { WallyReceiver, WallySender } from '../public/client.js';
 import { encodeMeta, encodeFragment, validFragment, FRAGMENT_MAX_PAYLOAD, encodeTransfer, decodeTransfer, newTransferId, encodeDone, FRAME_META_ACK } from '../shared/frames.js';
+import { hashBytes } from '../shared/file-manifest.js';
 
 await init({ module_or_path: readFileSync(new URL('../web/pkg/orbit_wasm_bg.wasm', import.meta.url)) });
 const bytes = new Uint8Array(8192).map((_, i) => i % 251);
@@ -87,4 +88,34 @@ acquisition.sessions = [
 await assert.rejects(() => acquisition.sendPayload(bytes), /writer unavailable/);
 assert.equal(released, true, 'writers acquired before a rejection are released');
 assert.equal(acquisition.encoder, null, 'encoder is released after writer acquisition failure');
+
+const disconnected = new WallyReceiver();
+disconnected.reader = { read: async () => ({ done: true }) };
+await assert.rejects(() => disconnected.receiveLoop(), /All receive paths closed/,
+  'an incomplete transfer cannot silently succeed when all paths close');
+assert.equal(disconnected.keepaliveTimer, null, 'presence timer is cleared on failure');
+assert.equal(disconnected.progressTimer, null, 'progress timer is cleared on failure');
+
+const surviving = new WallyReceiver();
+surviving.reader = { read: async () => { throw new Error('one path failed'); } };
+surviving.reader2 = { read: async () => { surviving.complete = true; return { done: true }; } };
+await surviving.receiveLoop();
+assert.equal(surviving.complete, true, 'one failed read path does not abort the surviving path');
+
+let acknowledgements = 0;
+const diskFailure = new WallyReceiver({ checkpoint: { store: { saveWave: async () => { throw new Error('storage quota exceeded'); } } } });
+diskFailure.transferId = id;
+diskFailure.heldWriters = [{ write: async () => { acknowledgements++; } }];
+const checkpointWave = { hash: await hashBytes(symbol), complete: false, dec: { free() {} } };
+await assert.rejects(() => diskFailure.persistWave(0, checkpointWave, symbol), /storage quota exceeded/);
+assert.equal(checkpointWave.complete, false, 'a failed checkpoint is not marked complete');
+assert.equal(acknowledgements, 0, 'a failed checkpoint is never acknowledged');
+
+let resultCalled = false;
+const mismatch = new WallyReceiver({ checkpoint: { store: {} }, onResult: () => { resultCalled = true; } });
+mismatch.meta = { resumable: true, totalWaves: 1, payloadLength: symbol.length,
+  waveLen: symbol.length, manifestRoot: '0'.repeat(64) };
+mismatch.waves = new Map([[0, { hash: await hashBytes(symbol), complete: true }]]);
+await assert.rejects(() => mismatch.finishCheckpointed(), /manifest does not match/);
+assert.equal(resultCalled, false, 'a mismatched full-file manifest cannot be confirmed');
 console.log('Receiver invariant tests passed');

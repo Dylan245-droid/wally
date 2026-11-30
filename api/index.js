@@ -4,6 +4,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { join, dirname, extname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { randomBytes } from "node:crypto";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, ".."); // parent of api/, i.e. wally/ root
@@ -113,15 +114,7 @@ function newRoom() {
 }
 
 function randomId() {
-  const bytes = new Uint8Array(12);
-  if (globalThis.crypto?.getRandomValues) {
-    globalThis.crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
-  }
-  return Array.from(bytes)
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+  return randomBytes(16).toString("hex");
 }
 
 /* -------------------------------------------------------------------------- */

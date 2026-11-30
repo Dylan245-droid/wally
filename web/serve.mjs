@@ -66,7 +66,7 @@ async function handleApi(url, req, res) {
 
   // Create room
   if (url.pathname === "/api/rooms" && method === "POST") {
-    const id = randomBytes(4).toString("hex");
+    const id = randomBytes(16).toString("hex");
     rooms.set(id, { createdAt: Date.now() });
     return json(res, 200, { roomId: id });
   }
@@ -131,8 +131,10 @@ const server = createServer(async (req, res) => {
       file = join(ROOT, "web", "index.html");
     } else if (path === "/client.js") {
       file = join(ROOT, "web", "client.js");
-    } else if (path === "/shared/frames.js" || path === "/frames.js") {
+    } else if (path === "/frames.js") {
       file = join(ROOT, "shared", "frames.js");
+    } else if (path.startsWith("/shared/")) {
+      file = join(ROOT, path);
     } else if (path.startsWith("/pkg/")) {
       file = join(ROOT, "web", path);
     } else if (path.startsWith("/dist/")) {

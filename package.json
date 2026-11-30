@@ -6,9 +6,7 @@
   "scripts": {
     "dev": "node web/serve.mjs",
     "start": "node web/serve.mjs",
-    "test": "node tests/invariants.test.mjs && node tests/datagram.test.mjs && node tests/api.test.mjs && node tests/waves.test.mjs"
-  },
-  "dependencies": {
-    "ws": "^8.18.0"
+    "test": "node tests/invariants.test.mjs && node tests/secure-transfer.test.mjs && node tests/datagram.test.mjs && node tests/api.test.mjs && node tests/resume.test.mjs && node -e \"process.env.WALLY_SECURE='1'; import('./tests/resume.test.mjs')\" && node tests/waves.test.mjs",
+    "test:browser": "node tests/checkpoint-browser.mjs"
   }
 }

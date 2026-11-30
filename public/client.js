@@ -9,6 +9,8 @@
 
 import init from "../pkg/orbit_wasm.js";
 import { Fountain, Decoder } from "../pkg/orbit_wasm.js";
+import { createFileManifest, hashBytes, manifestRootFromHashes } from "../shared/file-manifest.js";
+import { SECURE_FRAGMENT_PAYLOAD } from "../shared/secure-transfer.js";
 import {
   FRAME_META,
   FRAME_FRAGMENT,
@@ -20,6 +22,8 @@ import {
   FRAME_WAVEBITMAP,
   FRAME_META_ACK,
   FRAME_DONE_ACK,
+  FRAME_PAUSE,
+  FRAME_PAUSE_ACK,
   FRAGMENT_HEADER_SIZE,
   FRAGMENT_MAX_PAYLOAD,
   MAX_DATAGRAM_SIZE,
@@ -114,8 +118,15 @@ export class WallySender {
       filename: opts.filename ?? "transfer.bin",
       onLog: opts.onLog ?? (() => {}),
       onProgress: opts.onProgress ?? (() => {}),
+      checkpoint: opts.checkpoint ?? null,
+      secure: opts.secure ?? null,
+      onPreparationProgress: opts.onPreparationProgress ?? (() => {}),
+      onStatus: opts.onStatus ?? (() => {}),
+      doneTimeoutMs: opts.doneTimeoutMs ?? 10 * 60 * 1000,
     };
     this.encoder = null;
+    this.secure = this.opts.secure;
+    if (this.secure) this.transferId = this.secure.id;
     this.meta = null;
     this.sent = 0;
     this.done = false;
@@ -147,6 +158,8 @@ export class WallySender {
     // Fills up as the reader consumes frames; reset on each sendPayload.
     this.waveBitmap = {};
     this.cancelled = false;
+    this.pauseRequested = false;
+    this.pauseAcknowledged = false;
     this.metrics = { bytesSent: 0, fragmentsSent: 0 };
   }
 
@@ -214,18 +227,32 @@ export class WallySender {
         const { done, value } = await reader.read();
         if (done) break;
         if (!value || value.length === 0) continue;
-        if (value.length === 1 && value[0] === FRAME_KEEPALIVE) {
+        let data;
+        if (this.secure) {
+          const packet = await this.secure.open(new Uint8Array(value));
+          if (!packet) continue;
+          data = packet.frame;
+          if (data.length === 1 && data[0] === FRAME_KEEPALIVE) {
+            this.secure.adoptPeer(packet.epoch, packet.publicKey);
+          } else if (!this.secure.isPeer(packet.epoch, packet.publicKey)) continue;
+        } else if (value.length === 1 && value[0] === FRAME_KEEPALIVE) {
+          data = value;
+        } else {
+          const scoped = decodeTransfer(value);
+          if (!scoped || scoped.id !== this.transferId) continue;
+          data = scoped.frame;
+        }
+        if (data.length === 1 && data[0] === FRAME_KEEPALIVE) {
           this.receiverAlive = true;
           this.lastReceiverSeen = performance.now();
           if (this.pathSeen) this.pathSeen[idx] = performance.now();
           continue;
         }
-        const scoped = decodeTransfer(value);
-        if (!scoped || scoped.id !== this.transferId) continue;
-        const data = scoped.frame;
         const ft = data[0];
         if (ft === FRAME_META_ACK && data.length === 1) {
           this.metaAcknowledged = true;
+        } else if (ft === FRAME_PAUSE_ACK && data.length === 1) {
+          this.pauseAcknowledged = true;
         } else if (ft === FRAME_DONE && data.length === 1) {
           this.done = true;
           this.acknowledgeDone();
@@ -370,7 +397,7 @@ export class WallySender {
    * headers, re-announces): tiny volume, and redundancy keeps control
    * alive even on the path the bulk traffic is not using. */
   async broadcast(data) {
-    const scoped = encodeTransfer(this.transferId, data);
+    const scoped = this.secure ? await this.secure.seal(data) : encodeTransfer(this.transferId, data);
     let written = 0;
     let lastError;
     for (let i = 0; i < this.sessions.length; i++) {
@@ -382,7 +409,8 @@ export class WallySender {
   }
 
   async acknowledgeDone() {
-    const frame = encodeTransfer(this.transferId, new Uint8Array([FRAME_DONE_ACK]));
+    const payload = new Uint8Array([FRAME_DONE_ACK]);
+    const frame = this.secure ? await this.secure.seal(payload) : encodeTransfer(this.transferId, payload);
     for (let i = 0; i < this.sessions.length; i++) {
       let writer = this.activeWrites[i];
       let acquired = false;
@@ -394,22 +422,50 @@ export class WallySender {
     }
   }
 
+  async announcePause() {
+    for (let attempt = 0; attempt < 8 && !this.pauseAcknowledged; attempt++) {
+      try { await this.broadcast(new Uint8Array([FRAME_PAUSE])); }
+      catch (e) { this.opts.onLog(`Pause notification failed: ${e.message}`); }
+      if (!this.pauseAcknowledged) await sleep(300);
+    }
+    if (!this.pauseAcknowledged) this.opts.onLog('Pause could not be confirmed by the receiver');
+  }
+
   /** Starts sending a payload. Sends META, then datagrams, until DONE or budget. */
   async sendPayload(payload) {
     if (!this.session) throw new Error("Not connected");
     await loadWASM();
     this.cancelled = false;
-    this.transferId = newTransferId();
+    this.pauseRequested = false;
+    this.pauseAcknowledged = false;
+    this.transferId = this.secure?.id ?? this.opts.checkpoint?.transferId ?? newTransferId();
     this.metaAcknowledged = false;
     this.metrics = { bytesSent: 0, fragmentsSent: 0 };
 
     const isBlob = typeof Blob !== "undefined" && payload instanceof Blob;
+    if (this.opts.checkpoint && !isBlob) throw new Error("A file is required for a resumable transfer");
     const payloadLength = isBlob ? payload.size : payload.length;
     if (!Number.isSafeInteger(payloadLength) || payloadLength <= 0) throw new Error("Empty or invalid file");
-    const waved = payloadLength > WAVE_THRESHOLD;
+    const waved = Boolean(this.opts.checkpoint) || payloadLength > WAVE_THRESHOLD;
     if (isBlob && !waved) payload = new Uint8Array(await payload.arrayBuffer());
     const waveLen = WAVE_K * WAVE_SYMBOL_SIZE; // 8.4 MiB per wave
     const totalWaves = waved ? Math.ceil(payloadLength / waveLen) : 1;
+    let manifest = null;
+    let previous = null;
+    if (this.opts.checkpoint) {
+      const { store, roomId, transferId } = this.opts.checkpoint;
+      if (!store || !roomId) throw new Error("Checkpoint store and room are required");
+      if (transferId && this.opts.checkpoint.resume !== false) {
+        previous = await store.loadSession(transferId);
+        if (!previous || previous.role !== 'sender' || previous.roomId !== roomId) throw new Error("Resume checkpoint is missing or belongs to another room");
+        if (this.secure && previous.secret !== this.opts.checkpoint.secret) throw new Error("Resume secret does not match the original transfer");
+      }
+      manifest = await createFileManifest(payload, {
+        chunkSize: waveLen,
+        onProgress: progress => { this.checkCancelled(); this.opts.onPreparationProgress(progress); },
+      });
+      if (previous && previous.manifest.root !== manifest.root) throw new Error("The selected file differs from the original transfer");
+    }
 
     if (waved) {
       // Waves: each wave is its own fountain with its own checksum,
@@ -424,6 +480,7 @@ export class WallySender {
         mode: "waves",
         waveLen,
         totalWaves,
+        ...(manifest ? { resumable: true, manifestRoot: manifest.root } : {}),
       };
     } else {
       this.encoder = new Fountain(payload, this.opts.symbolSize);
@@ -438,7 +495,17 @@ export class WallySender {
       };
     }
 
+    if (this.opts.checkpoint) {
+      if (previous && !sameMeta(previous.meta, this.meta)) throw new Error("Resume metadata does not match the original transfer");
+      await this.opts.checkpoint.store.saveSession(this.transferId, {
+        role: 'sender', roomId: this.opts.checkpoint.roomId, meta: this.meta, manifest,
+        ...(this.opts.checkpoint.secret ? { secret: this.opts.checkpoint.secret } : {}),
+        createdAt: previous?.createdAt ?? Date.now(),
+      });
+    }
+
     const writes = [];
+    let metaTimer = null;
     this.activeWrites = writes;
     try {
     for (const s of this.sessions) writes.push(s.datagrams.writable.getWriter());
@@ -447,11 +514,11 @@ export class WallySender {
     // streaming: the relay drops datagrams sent before the 2nd peer joins.
     this.opts.onLog("Waiting for the receiver to join the room (up to 3 min)…");
     const waitStart = performance.now();
-    while (!this.receiverAlive && performance.now() - waitStart < 180000) {
+    while (!this.receiverAlive && (!previous || this.secure) && performance.now() - waitStart < 180000) {
       this.checkCancelled();
       await sleep(200);
     }
-    if (!this.receiverAlive) {
+    if (!this.receiverAlive && (!previous || this.secure)) {
       this.opts.onLog("No receiver joined the room — nothing was streamed");
       throw new Error("No receiver joined the room");
     }
@@ -470,13 +537,18 @@ export class WallySender {
       );
     }
     await this.broadcast(metaFrame);
-    const metaDeadline = performance.now() + 20000;
+    const metaDeadline = performance.now() + (previous ? 180000 : 20000);
     while (!this.metaAcknowledged && performance.now() < metaDeadline) {
       this.checkCancelled();
       await sleep(400);
       if (!this.metaAcknowledged) await this.broadcast(metaFrame);
     }
     if (!this.metaAcknowledged) throw new Error("Receiver did not acknowledge META (protocol v2 required)");
+    // The receiver may reload while the sender is still active. Re-announce
+    // metadata so a fresh receiver can restore its checkpoint in the same room.
+    metaTimer = setInterval(() => {
+      if (!this.done) this.broadcast(metaFrame).catch(e => this.opts.onLog(`META retry failed: ${e.message}`));
+    }, 1000);
 
     const start = performance.now();
     let lastLog = start;
@@ -484,7 +556,7 @@ export class WallySender {
 
     // Rateless pump pacing: leaky-bucket at `rate` symbols/s, AIMD-steered.
     const activeSymbolSize = waved ? WAVE_SYMBOL_SIZE : this.opts.symbolSize;
-    this.nseq = Math.ceil(activeSymbolSize / FRAGMENT_MAX_PAYLOAD);
+    this.nseq = Math.ceil(activeSymbolSize / (this.secure ? SECURE_FRAGMENT_PAYLOAD : FRAGMENT_MAX_PAYLOAD));
     this.rate = this.opts.rate ?? 256;
     this.rateAcc = 0;
     this.pumpClock = performance.now();
@@ -502,6 +574,7 @@ export class WallySender {
         const endOffset = Math.min(payloadLength, (w + 1) * waveLen);
         const slice = isBlob ? new Uint8Array(await payload.slice(startOffset, endOffset).arrayBuffer())
           : payload.subarray(startOffset, endOffset);
+        if (manifest && await hashBytes(slice) !== manifest.hashes[w]) throw new Error(`Source file changed at wave ${w + 1}`);
         const encoder = new Fountain(slice, WAVE_SYMBOL_SIZE);
         this.waveEncoder = encoder;
         const kLocal = Number(encoder.k());
@@ -523,6 +596,7 @@ export class WallySender {
           k: kLocal,
           symbolSize: WAVE_SYMBOL_SIZE,
           checksum: encoder.checksumHex(),
+          hash: manifest?.hashes[w],
         });
         await this.broadcast(header);
         await this.broadcast(header);
@@ -698,7 +772,21 @@ export class WallySender {
       );
     }
 
+    if (!this.done) {
+      this.opts.onLog('Waiting for receiver confirmation');
+      this.opts.onStatus('waiting-for-confirmation');
+      const deadline = performance.now() + this.opts.doneTimeoutMs;
+      while (!this.done && performance.now() < deadline) {
+        this.checkCancelled();
+        await sleep(200);
+      }
+    }
+    return { sent: this.sent, meta: this.meta, confirmed: this.done };
+    } catch (e) {
+      if (e?.name === 'AbortError' && this.pauseRequested && this.metaAcknowledged) await this.announcePause();
+      throw e;
     } finally {
+      if (metaTimer) clearInterval(metaTimer);
       for (const w of writes) {
         try { w.releaseLock(); } catch {}
       }
@@ -741,21 +829,22 @@ export class WallySender {
 
   /** Fragments a symbol into datagrams and sends each with pacing. */
   async sendSymbol(write, esi, symbol) {
-    const nseq = Math.ceil(symbol.length / FRAGMENT_MAX_PAYLOAD);
+    const maxPayload = this.secure ? SECURE_FRAGMENT_PAYLOAD : FRAGMENT_MAX_PAYLOAD;
+    const nseq = Math.ceil(symbol.length / maxPayload);
 
     if (nseq <= 1) {
       // Fits in a single datagram
       const frag = encodeFragment(esi, 0, 1, 0, symbol);
-      const scoped = encodeTransfer(this.transferId, frag);
+      const scoped = this.secure ? await this.secure.seal(frag) : encodeTransfer(this.transferId, frag);
       await write.write(scoped);
       this.metrics.bytesSent += scoped.length;
       this.metrics.fragmentsSent += 1;
     } else {
       for (let i = 0; i < nseq; i++) {
-        const offset = i * FRAGMENT_MAX_PAYLOAD;
-        const chunk = symbol.subarray(offset, offset + FRAGMENT_MAX_PAYLOAD);
+        const offset = i * maxPayload;
+        const chunk = symbol.subarray(offset, offset + maxPayload);
         const frag = encodeFragment(esi, i, nseq, offset, chunk);
-        const scoped = encodeTransfer(this.transferId, frag);
+        const scoped = this.secure ? await this.secure.seal(frag) : encodeTransfer(this.transferId, frag);
         await write.write(scoped);
         this.metrics.bytesSent += scoped.length;
         this.metrics.fragmentsSent += 1;
@@ -769,6 +858,8 @@ export class WallySender {
   }
 
   cancel() { this.cancelled = true; }
+
+  pause() { this.pauseRequested = true; this.cancelled = true; }
 
   checkCancelled() {
     if (this.cancelled) throw new DOMException("Transfer cancelled", "AbortError");
@@ -795,8 +886,14 @@ export class WallyReceiver {
       onLog: opts.onLog ?? (() => {}),
       onProgress: opts.onProgress ?? (() => {}),
       onResult: opts.onResult ?? (() => {}),
+      onPaused: opts.onPaused ?? (() => {}),
+      checkpoint: opts.checkpoint ?? null,
+      secure: opts.secure ?? null,
+      doneRetryMs: opts.doneRetryMs ?? 30000,
     };
     this.reader = null;
+    this.secure = this.opts.secure;
+    if (this.secure) this.transferId = this.secure.id;
     this.reader2 = null; // secondary path reader (multi-relay MVP)
     this.session = null;
     this.writer2 = null;
@@ -817,6 +914,8 @@ export class WallyReceiver {
     this.waveBytes = null; // wave -> reconstructed Uint8Array
     this.pending = null; // wave -> early symbols awaiting their WAVE header
     this.pendingCount = 0;
+    this.savedWaves = new Set();
+    this.receiveFailure = null;
 
     // Fragmentation reassembly: esi -> { parts: Map<seq, Uint8Array>, total, complete }
     this.reassembly = new Map();
@@ -891,7 +990,7 @@ export class WallyReceiver {
 
     // Announce presence to the sender every 300 ms so it knows when to stream.
     this.keepaliveTimer = setInterval(() => {
-      if (!this.complete) this.sendDatagram(encodeKeepalive());
+      if (!this.paused) this.sendDatagram(encodeKeepalive());
     }, 300);
 
     // Rateless pump: report (fed, frag, maxEsi) every 500 ms so the sender
@@ -933,7 +1032,20 @@ export class WallyReceiver {
     // JS), and duplicate frames across paths only refresh idempotent state.
     const loops = [this.readLoop(this.reader, "A")];
     if (this.reader2) loops.push(this.readLoop(this.reader2, "B"));
-    await Promise.all(loops);
+    try {
+      const results = await Promise.allSettled(loops);
+      for (const result of results) {
+        if (result.status === "rejected") this.opts.onLog(`Receive path failed: ${result.reason?.message ?? result.reason}`);
+      }
+      if (this.receiveFailure) throw this.receiveFailure;
+      if (this.paused) return { paused: true };
+      if (!this.complete) throw new Error("All receive paths closed before the transfer completed");
+    } finally {
+      if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
+      if (this.progressTimer) clearInterval(this.progressTimer);
+      this.keepaliveTimer = null;
+      this.progressTimer = null;
+    }
   }
 
   /** One per-path read loop: dispatch frames to the shared receiver state. */
@@ -945,17 +1057,34 @@ export class WallyReceiver {
         break;
       }
 
-      const scoped = decodeTransfer(new Uint8Array(value));
-      if (!scoped || (this.transferId && scoped.id !== this.transferId)) continue;
+      let scoped;
+      if (this.secure) {
+        const packet = await this.secure.open(new Uint8Array(value));
+        if (!packet) continue;
+        if (packet.frame[0] !== FRAME_META && !this.secure.isPeer(packet.epoch, packet.publicKey)) continue;
+        scoped = { id: this.secure.id, frame: packet.frame, epoch: packet.epoch, publicKey: packet.publicKey };
+      } else {
+        scoped = decodeTransfer(new Uint8Array(value));
+        if (!scoped || (this.transferId && scoped.id !== this.transferId)) continue;
+      }
       const data = scoped.frame;
       if (!this.transferId && data[0] !== FRAME_META) continue;
 
       const ft = frameType(data);
       switch (ft) {
         case FRAME_META:
-          if (this.handleMeta(data)) {
+          if (await this.acceptMeta(data, scoped.id)) {
             if (!this.transferId) this.transferId = scoped.id;
+            if (this.secure) this.secure.adoptPeer(scoped.epoch, scoped.publicKey);
             this.sendDatagram(new Uint8Array([FRAME_META_ACK]));
+            if (this.complete) this.announceDone();
+            if (!this.restoreStarted) {
+              this.restoreStarted = true;
+              if (this.savedWaves.size) {
+                this.restoringSaved = true;
+                this.restoreSavedWaves().catch(e => this.failReceive(e));
+              }
+            }
           }
           break;
         case FRAME_FRAGMENT:
@@ -968,6 +1097,17 @@ export class WallyReceiver {
           if (data.length === 1 && this.doneTimer) {
             clearInterval(this.doneTimer);
             this.doneTimer = null;
+          }
+          break;
+        case FRAME_PAUSE:
+          if (data.length !== 1) break;
+          this.sendDatagram(new Uint8Array([FRAME_PAUSE_ACK]));
+          if (!this.complete && !this.paused) {
+            this.paused = true;
+            this.opts.onPaused();
+            this.pauseTimer = setTimeout(() => {
+              for (const session of this.sessions) { try { session.close(); } catch {} }
+            }, 3000);
           }
           break;
         case FRAME_KEEPALIVE:
@@ -989,6 +1129,46 @@ export class WallyReceiver {
           this.opts.onLog(`Unknown frame type: ${ft}`);
       }
     }
+  }
+
+  async acceptMeta(data, id) {
+    if (this.meta) return this.handleMeta(data);
+    if (this.initializingMeta) {
+      if (this.initializingId !== id) return false;
+      return this.initializingMeta;
+    }
+    this.initializingId = id;
+    this.initializingMeta = (async () => {
+      let meta;
+      try { meta = JSON.parse(new TextDecoder().decode(data.subarray(1))); }
+      catch { return false; }
+      if (!validMeta(meta)) return false;
+      if (meta.resumable) {
+        if (meta.mode !== 'waves' || !/^[0-9a-f]{64}$/.test(meta.manifestRoot) || !this.opts.checkpoint?.store) return false;
+        const { store, roomId } = this.opts.checkpoint;
+        const previous = await store.loadSession(id);
+        if (previous && (previous.role !== 'receiver' || previous.roomId !== roomId || !sameMeta(previous.meta, meta))) {
+          throw new Error('Stored transfer metadata does not match');
+        }
+        const waves = await store.listWaves(id);
+        if (waves.some(w => !Number.isSafeInteger(w) || w < 0 || w >= meta.totalWaves)) throw new Error('Invalid stored wave index');
+        if (!previous && waves.length) throw new Error('Stored waves have no matching transfer');
+        const alreadyStored = waves.reduce((sum, w) => sum + Math.min(meta.waveLen, meta.payloadLength - w * meta.waveLen), 0);
+        if (store.ensureCapacity) await store.ensureCapacity(meta.payloadLength - alreadyStored);
+        this.completedCheckpoint = Boolean(previous?.complete && waves.length === meta.totalWaves);
+        await store.saveSession(id, { role: 'receiver', roomId, meta, createdAt: previous?.createdAt ?? Date.now(), ...(this.completedCheckpoint ? { complete: true } : {}) });
+        this.savedWaves = new Set(waves);
+      }
+      return this.handleMeta(data);
+    })();
+    try { return await this.initializingMeta; }
+    catch (e) { this.failReceive(e); throw e; }
+    finally { this.initializingMeta = null; }
+  }
+
+  failReceive(error) {
+    if (!this.receiveFailure) this.receiveFailure = error instanceof Error ? error : new Error(String(error));
+    for (const session of this.sessions) { try { session.close(); } catch {} }
   }
 
   handleMeta(data) {
@@ -1028,20 +1208,30 @@ export class WallyReceiver {
 
   /** Waved mode: arm a wave (geometry + checksum ride in the header). */
   handleWaveHeader(data) {
-    if (!this.waved || this.complete) return;
+    if (!this.waved || this.complete || this.paused) return;
+    if (this.restoringSaved) return;
     let info = null;
     try {
       info = decodeWaveHeader(data);
     } catch {
       info = null;
     }
-    if (!info || this.waves.has(info.wave)) return;
+    if (!info) return;
 
     const expectedLen = Number.isSafeInteger(info.wave) && info.wave >= 0 && info.wave < this.meta.totalWaves
       ? Math.min(this.meta.waveLen, this.meta.payloadLength - info.wave * this.meta.waveLen) : 0;
     if (!expectedLen || info.len !== expectedLen || info.symbolSize !== this.meta.symbolSize ||
         info.k !== Math.ceil(expectedLen / info.symbolSize) ||
         typeof info.checksum !== "string" || !/^[0-9a-f]+$/i.test(info.checksum)) return;
+    if (this.meta.resumable && !/^[0-9a-f]{64}$/.test(info.hash)) return;
+    const existing = this.waves.get(info.wave);
+    if (existing) {
+      if (existing.len !== info.len || existing.k !== info.k ||
+          (existing.hash !== undefined && existing.hash !== info.hash) ||
+          (existing.checksum !== undefined && existing.checksum !== info.checksum)) return;
+      if (existing.complete) this.sendDatagram(encodeWaveDone(info.wave));
+      return;
+    }
 
     let dec;
     try { dec = new Decoder(info.len, info.symbolSize, info.k, info.checksum); }
@@ -1051,6 +1241,8 @@ export class WallyReceiver {
       dec,
       len: info.len,
       k: info.k,
+      hash: info.hash,
+      checksum: info.checksum,
       complete: false,
     });
     this.opts.onLog(
@@ -1071,8 +1263,8 @@ export class WallyReceiver {
   }
 
   handleFragment(data) {
-    if (!this.meta || this.complete) return;
-    const frag = validFragment(data, this.meta.symbolSize);
+    if (!this.meta || this.complete || this.paused || this.restoringSaved) return;
+    const frag = validFragment(data, this.meta.symbolSize, this.secure ? SECURE_FRAGMENT_PAYLOAD : FRAGMENT_MAX_PAYLOAD);
     if (!frag) return;
     if ((!this.waved && frag.esi >= this.meta.budget) ||
         (this.waved && Math.floor(frag.esi / this.meta.k) >= this.meta.totalWaves)) return;
@@ -1154,7 +1346,6 @@ export class WallyReceiver {
         const payload = this.decoder.reconstruct();
         if (payload.length !== this.meta.payloadLength) throw new Error("Reconstructed payload length mismatch");
         this.complete = true;
-        if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
         if (this.progressTimer) clearInterval(this.progressTimer);
         const ok = payload.length === this.meta.payloadLength;
         const elapsed = (performance.now() - this.startedAt) / 1000;
@@ -1205,6 +1396,7 @@ export class WallyReceiver {
       }
       return;
     }
+    if (st.persisting) return;
     this.fed += 1;
     const local = esi - idx * this.meta.k;
 
@@ -1255,6 +1447,11 @@ export class WallyReceiver {
           );
           return;
         }
+        if (this.meta.resumable) {
+          st.persisting = true;
+          this.persistWave(idx, st, bytes).catch(e => this.failReceive(e));
+          return;
+        }
         st.complete = true;
         this.waveBytes.set(idx, bytes);
         this.wavesDone += 1;
@@ -1273,33 +1470,79 @@ export class WallyReceiver {
     }
   }
 
+  async restoreSavedWaves() {
+    for (const i of [...this.savedWaves].sort((a, b) => a - b)) {
+      const bytes = await this.opts.checkpoint.store.loadWave(this.transferId, i);
+      const len = Math.min(this.meta.waveLen, this.meta.payloadLength - i * this.meta.waveLen);
+      if (!bytes || bytes.length !== len) throw new Error(`Stored wave ${i + 1} is missing or corrupted`);
+      const hash = await hashBytes(bytes);
+      this.waves.set(i, { len, k: Math.ceil(len / this.meta.symbolSize), hash, complete: true });
+      this.wavesDone++;
+      this.sendDatagram(encodeWaveDone(i));
+    }
+    this.restoringSaved = false;
+    if (this.wavesDone === this.meta.totalWaves) await this.finishCheckpointed();
+  }
+
+  async persistWave(idx, st, bytes) {
+    if (await hashBytes(bytes) !== st.hash) throw new Error(`Wave ${idx + 1} failed SHA-256 verification`);
+    await this.opts.checkpoint.store.saveWave(this.transferId, idx, bytes);
+    st.dec.free();
+    st.dec = null;
+    st.seen = null;
+    st.persisting = false;
+    st.complete = true;
+    this.savedWaves.add(idx);
+    this.wavesDone++;
+    for (let i = 0; i < 3; i++) this.sendDatagram(encodeWaveDone(idx));
+    if (this.wavesDone === this.meta.totalWaves) await this.finishCheckpointed();
+  }
+
+  async finishCheckpointed() {
+    if (this.finishingCheckpoint) return this.finishingCheckpoint;
+    this.finishingCheckpoint = (async () => {
+      const hashes = Array.from({ length: this.meta.totalWaves }, (_, i) => this.waves.get(i)?.hash);
+      const root = await manifestRootFromHashes(this.meta.payloadLength, this.meta.waveLen, hashes);
+      if (root !== this.meta.manifestRoot) throw new Error('Reconstructed file manifest does not match');
+      const store = this.opts.checkpoint.store;
+      const session = await store.loadSession(this.transferId);
+      if (!session || !sameMeta(session.meta, this.meta)) throw new Error('Transfer checkpoint is missing');
+      await store.saveSession(this.transferId, { ...session, complete: true });
+      this.finishWaved();
+    })();
+    return this.finishingCheckpoint;
+  }
+
   /** Waved mode: concatenate all waves, deliver, send overall DONE. */
   finishWaved() {
     for (let w = 0; w < this.meta.totalWaves; w++) {
-      if (!this.waveBytes.has(w)) {
+      if (this.meta.resumable ? !this.waves.get(w)?.complete : !this.waveBytes.has(w)) {
         this.opts.onLog(`Cannot finish: wave ${w + 1} is missing`);
         return;
       }
     }
     this.complete = true;
-    if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
     if (this.progressTimer) clearInterval(this.progressTimer);
 
-    const out = new Uint8Array(this.meta.payloadLength);
+    const out = this.meta.resumable ? null : new Uint8Array(this.meta.payloadLength);
     const ok = true;
-    for (let w = 0; w < this.meta.totalWaves; w++) {
+    for (let w = 0; out && w < this.meta.totalWaves; w++) {
       const bytes = this.waveBytes.get(w);
       out.set(bytes, w * this.meta.waveLen);
     }
     const elapsed = (performance.now() - this.startedAt) / 1000;
-    const mbps = (out.length / 1048576) / elapsed;
+    const mbps = (this.meta.payloadLength / 1048576) / elapsed;
     const totalK = Math.ceil(this.meta.payloadLength / this.meta.symbolSize);
+    const expectedWaves = this.meta.resumable
+      ? Array.from({ length: this.meta.totalWaves }, (_, i) => ({ len: this.waves.get(i).len, hash: this.waves.get(i).hash }))
+      : null;
     this.opts.onLog(
-      `DECODED ${out.length} bytes from ${this.meta.totalWaves} waves ` +
+      `DECODED ${this.meta.payloadLength} bytes from ${this.meta.totalWaves} waves ` +
         `(overhead x${(this.fed / totalK).toFixed(3)}, ${mbps.toFixed(2)} MiB/s)`
     );
     this.opts.onResult({
       payload: out,
+      ...(this.meta.resumable ? { saveTo: handle => this.saveCheckpointedFile(handle, expectedWaves) } : {}),
       ok,
       meta: this.meta,
       received: this.received,
@@ -1313,10 +1556,35 @@ export class WallyReceiver {
     this.announceDone();
   }
 
+  async saveCheckpointedFile(handle, expectedWaves) {
+    const output = await handle.createWritable();
+    try {
+      for (let i = 0; i < this.meta.totalWaves; i++) {
+        const bytes = await this.opts.checkpoint.store.loadWave(this.transferId, i);
+        const st = expectedWaves[i];
+        if (!bytes || !st || bytes.length !== st.len || await hashBytes(bytes) !== st.hash) throw new Error(`Stored wave ${i + 1} is missing or corrupted`);
+        await output.write(bytes);
+      }
+      await output.close();
+    } catch (e) {
+      try { await output.abort(); } catch {}
+      throw e;
+    }
+  }
+
   announceDone() {
     if (this.doneTimer) return;
     this.sendDatagram(encodeDone());
-    this.doneTimer = setInterval(() => this.sendDatagram(encodeDone()), 400);
+    const deadline = performance.now() + this.opts.doneRetryMs;
+    this.doneTimer = setInterval(() => {
+      if (performance.now() >= deadline) {
+        clearInterval(this.doneTimer);
+        this.doneTimer = null;
+        this.opts.onLog('Completion acknowledgement was not received');
+        return;
+      }
+      this.sendDatagram(encodeDone());
+    }, 400);
   }
 
   /** Sends a control frame back to the sender (KEEPALIVE/PROGRESS/
@@ -1324,7 +1592,10 @@ export class WallyReceiver {
    * frames, and broadcasting keeps the AIMD feedback alive through the
    * healthy path during a collapse on the other one. */
   async sendDatagram(data) {
-    if (data[0] !== FRAME_KEEPALIVE) {
+    if (this.secure) {
+      try { data = await this.secure.seal(data); }
+      catch (e) { this.opts.onLog(`Secure control frame failed: ${e.message}`); return; }
+    } else if (data[0] !== FRAME_KEEPALIVE) {
       if (!this.transferId) return;
       data = encodeTransfer(this.transferId, data);
     }
@@ -1338,10 +1609,11 @@ export class WallyReceiver {
     if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
     if (this.progressTimer) clearInterval(this.progressTimer);
     if (this.doneTimer) clearInterval(this.doneTimer);
+    if (this.pauseTimer) clearTimeout(this.pauseTimer);
     this.heldWriters = [];
     if (this.decoder) { this.decoder.free(); this.decoder = null; }
     if (this.waves) {
-      for (const st of this.waves.values()) st.dec.free();
+      for (const st of this.waves.values()) st.dec?.free();
       this.waves.clear();
     }
     this.reassembly.clear();

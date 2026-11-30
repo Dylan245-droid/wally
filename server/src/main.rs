@@ -30,6 +30,7 @@ type SharedState = Arc<Mutex<AppState>>;
 
 struct Room {
     created_at: Instant,
+    pending: usize,
     // (session_id, session) — ids make per-destination OUT accounting possible.
     sessions: Vec<(u64, web_transport_quinn::Session)>,
     // session_id -> datagrams forwarded TO that session (OUT leg accounting).
@@ -43,6 +44,7 @@ impl Room {
     fn new() -> Self {
         Self {
             created_at: Instant::now(),
+            pending: 0,
             sessions: Vec::new(),
             out_counts: HashMap::new(),
         }
@@ -64,10 +66,29 @@ impl AppState {
         self.rooms.entry(room_id.to_string()).or_insert_with(Room::new)
     }
 
+    // Reserve before accepting a session, so concurrent handshakes cannot
+    // bypass the cap. Four slots allow a reconnect while old sessions expire.
+    fn reserve(&mut self, room_id: &str) -> bool {
+        const MAX_ROOMS: usize = 10_000;
+        const MAX_ROOM_SESSIONS: usize = 4;
+        if !self.rooms.contains_key(room_id) && self.rooms.len() >= MAX_ROOMS { return false; }
+        let room = self.has_or_create(room_id);
+        if room.sessions.len() + room.pending >= MAX_ROOM_SESSIONS { return false; }
+        room.pending += 1;
+        true
+    }
+
+    fn release_reservation(&mut self, room_id: &str) {
+        if let Some(room) = self.rooms.get_mut(room_id) {
+            room.pending = room.pending.saturating_sub(1);
+            if room.pending == 0 && room.sessions.is_empty() { self.rooms.remove(room_id); }
+        }
+    }
+
     fn cleanup(&mut self) {
         let now = Instant::now();
         self.rooms
-            .retain(|_, room| !room.sessions.is_empty() || now.duration_since(room.created_at) < Duration::from_secs(30 * 60));
+            .retain(|_, room| room.pending > 0 || !room.sessions.is_empty() || now.duration_since(room.created_at) < Duration::from_secs(30 * 60));
     }
 }
 
@@ -354,10 +375,16 @@ async fn handle_wt_request(request: web_transport_quinn::Request, state: SharedS
     }
 
     let room_id = room_id.unwrap();
+    if !state.lock().await.reserve(&room_id) {
+        tracing::warn!("Room or relay session capacity reached");
+        let _ = request.reject(http::StatusCode::TOO_MANY_REQUESTS).await;
+        return;
+    }
     let session = match request.respond(ConnectResponse::OK).await {
         Ok(session) => session,
         Err(e) => {
             tracing::error!("Failed to accept session: {}", e);
+            state.lock().await.release_reservation(&room_id);
             return;
         }
     };
@@ -368,6 +395,7 @@ async fn handle_wt_request(request: web_transport_quinn::Request, state: SharedS
     {
         let mut s = state.lock().await;
         let room = s.has_or_create(&room_id);
+        room.pending = room.pending.saturating_sub(1);
         room.sessions.push((session_id, session.clone()));
         let total = room.sessions.len();
         tracing::info!(
@@ -402,6 +430,7 @@ async fn datagram_relay_loop(
     loop {
         match session.read_datagram().await {
             Ok(data) => {
+                if data.len() > 1200 { continue; }
                 received += 1;
                 if received == 1 {
                     tracing::info!(
@@ -469,7 +498,23 @@ async fn datagram_relay_loop(
             .map(|r| r.sessions.len())
             .unwrap_or(0)
     );
-    if s.rooms.get(&room_id).is_some_and(|room| room.sessions.is_empty()) {
+    if s.rooms.get(&room_id).is_some_and(|room| room.sessions.is_empty() && room.pending == 0) {
         s.rooms.remove(&room_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_reservations_are_bounded_and_released() {
+        let mut state = AppState::new();
+        for _ in 0..4 { assert!(state.reserve("room")); }
+        assert!(!state.reserve("room"));
+        state.release_reservation("room");
+        assert!(state.reserve("room"));
+        for _ in 0..4 { state.release_reservation("room"); }
+        assert!(!state.rooms.contains_key("room"));
     }
 }

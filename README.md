@@ -4,7 +4,7 @@
 
 WAllY is an experimental browser file-transfer project using fountain codes over unreliable WebTransport datagrams (QUIC/HTTP-3). The codec can reconstruct a file from sufficiently many suitable encoded symbols. A WebRTC fallback uses an unordered DataChannel configured without retransmissions; successful reconstruction and control delivery still depend on the limits and behavior of the implementation.
 
-**WebRTC fallback** is available for browsers without WebTransport support (Safari, Firefox). The WebRTC deployment is live on Vercel — see [Live Demo](#live-demo-webrtc-fallback).
+The experimental secure, resumable UI targets desktop Chrome with WebTransport. Legacy WebRTC code remains in the repository, but is not used by that UI because it does not yet implement the same security and resume protocol.
 
 ## Architecture
 
@@ -18,17 +18,15 @@ Browser B ──┘                                         ├──► Fountai
 ```
 
 - **Transport**: WebTransport datagrams (unreliable, unordered, congestion-controlled QUIC)
-- **Fallback**: WebRTC data channels (signaling via HTTP API, deployed on Vercel + Upstash Redis)
+- **Legacy fallback**: WebRTC DataChannels and HTTP signaling remain in the codebase; they are not part of the secure, resumable UI.
 - **Codec**: orbit-fountain (LT + LDPC + HDPC rateless codes) compiled to WASM
 - **Server**: room-based relay with in-memory session state; it forwards datagrams to other sessions in the room without storing file contents. Admission is not currently authenticated or limited to two participants.
 
-## Live Demo (WebRTC fallback)
+## Deployment and local prototype
 
 **https://wally-sigma-ten.vercel.app**
 
-- Intended for browsers with WebTransport or WebRTC DataChannel support; browser compatibility has not yet been comprehensively tested.
-- Uses WebRTC DataChannels when WebTransport is unavailable
-- Signaling via HTTPS API on Vercel, rooms persisted in Upstash Redis (`UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN`)
+The live site currently serves the last deployed version; features described as a local prototype below may not yet be published. Desktop Chrome is the first supported target. Rooms for the legacy signaling API use Upstash Redis when configured (`UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN`).
 
 From the Vercel page, Chrome uses the **WebTransport relay on the project VPS** (`wally.nounconcept.com`, Let's Encrypt production certificate, QUIC on **UDP 443**) — no tricks needed.
 
@@ -36,11 +34,11 @@ The browser also attempts a second connection to the same host on UDP 4444. Thes
 
 ## Current status and security
 
-The v2 framing protocol has a per-transfer identifier and acknowledgements for META and DONE. WebTransport supports local cancellation and reads large input files one wave at a time. The receiver still assembles the full output in memory, and the codec runs on the main thread. Resume, remote cancellation and complete failure handling remain unfinished.
+The local prototype adds encrypted transport, acknowledged pause, and resumable WebTransport transfers. Completed waves are stored locally and verified before acknowledgement; output is saved progressively. A sender must select the original file again when resuming. Browser storage may be unavailable, evicted, deleted, or run out of space; in such cases recovery cannot be guaranteed. WASM still runs on the main thread.
 
-The intended first supported platform is desktop Chrome, with a target of files up to 10 GB and recovery after browser or machine restarts. Those capabilities, as well as end-to-end encryption and peer authentication, are planned and have not yet been demonstrated.
+The intended first supported platform is desktop Chrome, with a target of files up to 3 GB and recovery after browser or machine restarts. A 3 GiB capacity test is in progress. The experimental cryptographic protocol has **not** received independent security review.
 
-Rooms and metadata are not authenticated, and file contents are not end-to-end encrypted. A transfer identifier and a checksum are not security guarantees. Do not rely on the current implementation for confidential files or exposure to untrusted participants. See [PLAN-REALISATION.md](PLAN-REALISATION.md) for the work remaining and test limitations.
+The share link is a bearer capability: anyone obtaining its secret can attempt to participate. The displayed code confirms that both sides have the same link; it does not distinguish two holders of that link. The relay can deny service and observe traffic volume and timing. The current implementation has not been independently audited; do not rely on it for sensitive files until it has been reviewed. See [SECURITY-MODEL.md](SECURITY-MODEL.md) and [PLAN-REALISATION.md](PLAN-REALISATION.md).
 
 ## Relay TLS modes (wally-server)
 
@@ -78,11 +76,12 @@ node web/serve.mjs
 # 3. Run tests
 npm install
 npm test
+npm run test:browser
 ```
 
 Open `http://127.0.0.1:8787/` in Chrome/Edge. Create a room on one tab, open the shareable link on another.
 
-For browsers without WebTransport (Safari/Firefox), the page automatically falls back to WebRTC — just use the [Vercel-hosted version](https://wally-sigma-ten.vercel.app).
+The secure, resumable UI requires WebTransport and the Chrome file-system APIs. The legacy WebRTC implementation is not a security-equivalent fallback.
 
 ## Project Structure
 
@@ -117,12 +116,7 @@ The public repository is [Dylan245-droid/wally](https://github.com/Dylan245-droi
 
 ## Framing Protocol
 
-Protocol v2 wraps each transfer frame in a 17-byte envelope containing a
-random 128-bit transfer identifier. META is retransmitted until acknowledged;
-DONE is repeated until acknowledged. Participants must both use v2: older
-clients do not interoperate. The identifier prevents accidental cross-transfer
-mix-ups; it does not authenticate peers or encrypt data. Presence KEEPALIVE
-remains unscoped and is not proof of authorization.
+The local secure protocol uses a random transfer identifier and a 256-bit secret in the URL fragment. Authenticated datagrams use ephemeral X25519, HKDF-SHA-256 and AES-GCM with fresh epochs and sequence numbers; datagrams are padded to 1200 bytes. META and DONE are retransmitted until acknowledged; pause is acknowledged as well. The local protocol is incompatible with the legacy unencrypted v2 framing. For assumptions and limitations, see [SECURITY-MODEL.md](SECURITY-MODEL.md).
 
 WebTransport datagrams are MTU-limited (~1200 bytes). Fountain symbols can be larger, so each symbol is fragmented:
 
@@ -134,6 +128,7 @@ WebTransport datagrams are MTU-limited (~1200 bytes). Fountain symbols can be la
 | KEEPALIVE | `0x03`    | (empty) — keep session alive                       |
 | META_ACK | `0x0a` | receiver acknowledges valid metadata |
 | DONE_ACK | `0x0b` | sender acknowledges completion confirmation |
+| PAUSE / PAUSE_ACK | `0x0d` / `0x0e` | pause and its acknowledgement |
 
 ## Performance
 
