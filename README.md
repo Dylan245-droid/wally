@@ -26,7 +26,7 @@ Browser B ──┘                                         ├──► Fountai
 
 **https://wally-sigma-ten.vercel.app**
 
-The live site currently serves the last production version. The experimental prototype is published separately on the `milestone/resumable-secure` preview branch. Desktop Chrome is the first supported target. Rooms for the legacy signaling API use Upstash Redis when configured (`UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN`).
+The experimental prototype is deployed from the `main` branch. Desktop Chrome is the first supported target. Rooms for the legacy signaling API use Upstash Redis when configured (`UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN`).
 
 From the Vercel page, Chrome uses the **WebTransport relay on the project VPS** (`wally.nounconcept.com`, Let's Encrypt production certificate, QUIC on **UDP 443**) — no tricks needed.
 
