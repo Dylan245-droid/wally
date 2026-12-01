@@ -34,7 +34,7 @@ cp "$CARGO_TARGET_DIR/release/wally-server" "$binary.next"
 chmod 755 "$binary.next"
 mv -f "$binary.next" "$binary"
 healthy() {
-  systemctl is-active --quiet "$1" && ss -H -lun | awk '{print $5}' | grep -Eq ":$2$"
+  systemctl is-active --quiet "$1" && ss -H -lun | awk '{print $4}' | grep -Eq ":$2$"
 }
 rollback() {
   echo 'Relay health check failed; restoring previous binary.' >&2
