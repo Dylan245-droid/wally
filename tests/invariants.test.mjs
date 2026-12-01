@@ -6,6 +6,16 @@ import { encodeMeta, encodeFragment, validFragment, FRAGMENT_MAX_PAYLOAD, encode
 import { hashBytes } from '../shared/file-manifest.js';
 
 await init({ module_or_path: readFileSync(new URL('../web/pkg/orbit_wasm_bg.wasm', import.meta.url)) });
+const limitedSender = new WallySender();
+limitedSender.rate = 256;
+limitedSender.nseq = 4;
+limitedSender.sent = 10;
+limitedSender.lastProgress = { fed: 0, frag: 0, sent: 0, t: performance.now() - 1000 };
+limitedSender.onReceiverProgress({ fed: 10, frag: 40 });
+assert.equal(limitedSender.rate, 256, 'sender-side processing limits must not cause a downward pacing spiral');
+limitedSender.lastProgress = { fed: 0, frag: 0, sent: 0, t: performance.now() - 1000 };
+limitedSender.onReceiverProgress({ fed: 5, frag: 40 });
+assert.equal(limitedSender.rate, 128, 'observed waste must still reduce the pacing rate');
 const bytes = new Uint8Array(8192).map((_, i) => i % 251);
 const encoder = new Fountain(bytes, 4096);
 const meta = { filename: 'test.bin', payloadLength: encoder.payloadLen(), symbolSize: encoder.symbolSize(),

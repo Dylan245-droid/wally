@@ -88,8 +88,12 @@ impl AppState {
     fn cleanup(&mut self) {
         let now = Instant::now();
         self.rooms
-            .retain(|_, room| room.pending > 0 || !room.sessions.is_empty() || now.duration_since(room.created_at) < Duration::from_secs(30 * 60));
+            .retain(|_, room| keep_room(now, room.created_at, room.pending, room.sessions.len()));
     }
+}
+
+fn keep_room(now: Instant, created_at: Instant, pending: usize, sessions: usize) -> bool {
+    pending > 0 || sessions > 0 || now.duration_since(created_at) < Duration::from_secs(30 * 60)
 }
 
 /* -------------------------------------------------------------------------- */
@@ -506,6 +510,16 @@ async fn datagram_relay_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_rooms_survive_the_expiration_delay() {
+        let now = Instant::now();
+        let old = now - Duration::from_secs(31 * 60);
+        assert!(keep_room(now, old, 0, 1));
+        assert!(keep_room(now, old, 1, 0));
+        assert!(!keep_room(now, old, 0, 0));
+        assert!(keep_room(now, now, 0, 0));
+    }
 
     #[test]
     fn concurrent_reservations_are_bounded_and_released() {

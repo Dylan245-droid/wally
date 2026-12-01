@@ -286,13 +286,14 @@ export class WallySender {
     const now = performance.now();
     this.lastProgressAt = now;
     const last = this.lastProgress;
-    if (!last) { this.lastProgress = { fed: p.fed, frag: p.frag, t: now }; return; }
+    if (!last) { this.lastProgress = { fed: p.fed, frag: p.frag, sent: this.sent, t: now }; return; }
     const dt = (now - last.t) / 1000;
     if (dt < 0.1) return;
     const dfed = p.fed - last.fed;
     const dfrag = p.frag - last.frag;
     if (dfed < 0 || dfrag < 0) return;
-    this.lastProgress = { fed: p.fed, frag: p.frag, t: now };
+    const produced = Math.max(0, this.sent - last.sent) / dt;
+    this.lastProgress = { fed: p.fed, frag: p.frag, sent: this.sent, t: now };
     const drain = dfed / dt;
     const nseq =
       this.nseq ?? Math.ceil(this.opts.symbolSize / FRAGMENT_MAX_PAYLOAD);
@@ -310,6 +311,11 @@ export class WallySender {
     } else if (waste >= 0.02) {
       // Redundancy produces nothing new: back off (congestion signal).
       this.rate = Math.max(32, this.rate * 0.5);
+    } else if (produced < 0.7 * prev) {
+      // A sender limited by CPU or browser scheduling cannot reach its target
+      // rate. Reducing that target again would trap it at the minimum, even
+      // though the network is not exhibiting waste in this window.
+      this.rate = prev;
     } else if (drain >= 0.9 * prev) {
       // Drain keeps up with our rate: safe to probe upward.
       this.rate = Math.min(PUMP_RATE_CAP, this.rate * 1.25);
@@ -553,6 +559,7 @@ export class WallySender {
     const start = performance.now();
     let lastLog = start;
     let lastSent = 0;
+    let confirmedBytesThisRun = 0;
 
     // Rateless pump pacing: leaky-bucket at `rate` symbols/s, AIMD-steered.
     const activeSymbolSize = waved ? WAVE_SYMBOL_SIZE : this.opts.symbolSize;
@@ -570,6 +577,7 @@ export class WallySender {
       // ---- Waved mode: sequential waves; global esi = wave * WAVE_K + local.
       for (let w = 0; w < totalWaves && !this.done; w++) {
         this.waveFlags[w] = false;
+        const sentAtWaveStart = this.sent;
         const startOffset = w * waveLen;
         const endOffset = Math.min(payloadLength, (w + 1) * waveLen);
         const slice = isBlob ? new Uint8Array(await payload.slice(startOffset, endOffset).arrayBuffer())
@@ -723,7 +731,8 @@ export class WallySender {
         const dt = Math.max(0.001, (now - lastLog) / 1000);
         const inst =
           ((this.sent - lastSent) * WAVE_SYMBOL_SIZE) / 1048576 / dt;
-        const avg = (payloadLength / 1048576) / ((now - start) / 1000);
+        if (this.sent > sentAtWaveStart) confirmedBytesThisRun += slice.length;
+        const avg = (confirmedBytesThisRun / 1048576) / ((now - start) / 1000);
         this.opts.onLog(
           `sent ${this.sent} symbols (inst ${inst.toFixed(2)} MiB/s, avg ${avg.toFixed(2)} MiB/s)`
         );
@@ -755,7 +764,7 @@ export class WallySender {
           const now = performance.now();
           const dt = (now - lastLog) / 1000;
           const inst = ((this.sent - lastSent) * sym.length) / 1048576 / dt;
-          const avg = (payloadLength / 1048576) / ((now - start) / 1000);
+      const avg = (Math.min(payloadLength, this.sent * sym.length) / 1048576) / ((now - start) / 1000);
           this.opts.onLog(
             `sent ${this.sent} symbols (inst ${inst.toFixed(2)} MiB/s, avg ${avg.toFixed(2)} MiB/s)`
           );
@@ -840,11 +849,17 @@ export class WallySender {
       this.metrics.bytesSent += scoped.length;
       this.metrics.fragmentsSent += 1;
     } else {
-      for (let i = 0; i < nseq; i++) {
+      // Encrypt fragments of one symbol concurrently, while preserving their
+      // write order and keeping the in-flight work bounded to one symbol.
+      const encrypted = this.secure ? await Promise.all(Array.from({ length: nseq }, (_, i) => {
         const offset = i * maxPayload;
         const chunk = symbol.subarray(offset, offset + maxPayload);
-        const frag = encodeFragment(esi, i, nseq, offset, chunk);
-        const scoped = this.secure ? await this.secure.seal(frag) : encodeTransfer(this.transferId, frag);
+        return this.secure.seal(encodeFragment(esi, i, nseq, offset, chunk));
+      })) : null;
+      for (let i = 0; i < nseq; i++) {
+        const offset = i * maxPayload;
+        const scoped = encrypted ? encrypted[i] : encodeTransfer(this.transferId,
+          encodeFragment(esi, i, nseq, offset, symbol.subarray(offset, offset + maxPayload)));
         await write.write(scoped);
         this.metrics.bytesSent += scoped.length;
         this.metrics.fragmentsSent += 1;
