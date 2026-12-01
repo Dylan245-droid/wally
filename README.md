@@ -32,6 +32,8 @@ From the Vercel page, Chrome uses the **WebTransport relay on the project VPS** 
 
 The browser also attempts a second connection to the same host on UDP 4444. These are separate relay processes, not independently hosted network paths.
 
+GitHub Actions deploys the VPS relay after both application and relay tests pass on a push to `main`. The VPS builds the exact tested revision with the checked-in Cargo lockfile, skips restarts when `server/` is unchanged, and restarts the secondary and primary services in sequence. Failed service/port checks restore the previous binary. A restart interrupts connections using that relay; transfer resumption remains subject to the documented limitations. The deployment key is restricted to a root-owned forced command, installed from `deploy/relay-deploy.sh`; changing this script in the repository requires an administrator to update that installed command. Vercel deploys the web application separately and is not gated by this workflow.
+
 ## Current status and security
 
 The local prototype adds encrypted transport, acknowledged pause, and resumable WebTransport transfers. Completed waves are stored locally and verified before acknowledgement; output is saved progressively. A sender must select the original file again when resuming. Browser storage may be unavailable, evicted, deleted, or run out of space; in such cases recovery cannot be guaranteed. WASM still runs on the main thread.

@@ -19,4 +19,24 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --manifest-path server/Cargo.toml
+      - run: cargo test --locked --manifest-path server/Cargo.toml
+  deploy-relay:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, relay]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: wally-relay-production
+      cancel-in-progress: false
+    steps:
+      - name: Deploy tested revision to VPS
+        env:
+          DEPLOY_KEY: ${{ secrets.WALLY_RELAY_DEPLOY_KEY }}
+          HOST_KEY: ${{ secrets.WALLY_RELAY_HOST_KEY }}
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_KEY" > "$HOME/.ssh/wally_deploy"
+          printf '%s\n' "$HOST_KEY" > "$HOME/.ssh/known_hosts"
+          ssh -i "$HOME/.ssh/wally_deploy" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 -p 6666 genese_estivale@51.210.178.164 "$GITHUB_SHA"
