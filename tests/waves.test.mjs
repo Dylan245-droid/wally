@@ -27,6 +27,7 @@ await init({ module_or_path: wasmBytes });
 // the peer's queue. close() ends the peer's read loop with { done: true }.
 const rooms = new Map();
 const droppedControl = new Map();
+let deliveryDelayMs = 0;
 
 class FakeWebTransport {
   constructor(url) {
@@ -69,11 +70,15 @@ class FakeWebTransport {
               droppedControl.set(frame[0], (droppedControl.get(frame[0]) ?? 0) + 1);
               return;
             }
-            const peer = pair?.sides[1 - self.index];
-            if (peer && !peer.closedFlag) {
-              pair.delivered[self.index]++;
-              peer._deliver(data);
-            }
+            const deliver = () => {
+              const peer = pair?.sides[1 - self.index];
+              if (peer && !peer.closedFlag) {
+                pair.delivered[self.index]++;
+                peer._deliver(data);
+              }
+            };
+            if (deliveryDelayMs > 0) setTimeout(deliver, deliveryDelayMs);
+            else deliver();
           },
           releaseLock() {},
         }),
@@ -164,6 +169,7 @@ async function runTransfer(size, label, opts = {}) {
   armWatchdog(label, logs, opts.watchdogMs ?? 240000);
 
   console.log(`__START__ ${label}`);
+  deliveryDelayMs = opts.latencyMs ?? 0;
   const payload = new Uint8Array(randomBytes(size));
   let result = null;
   const onResult = (r) => (result = r);
@@ -300,5 +306,19 @@ const r6 = await runTransfer(12 * 1024 * 1024, "multipath-death", {
   killPathB: true,
 });
 assert(r6.meta.mode === "waves", "multipath-death: meta.mode === 'waves'");
+
+// --- Test 7: 336 ms RTT + 1 % loss, 24 MiB (3 waves), pipelined ---
+// Target KPI: sustained >= 1.5 MiB/s even with 336 ms RTT. One-way latency is
+// 168 ms each direction; pipelining overlaps wave rescue with the next wave
+// instead of paying a full RTT stall per wave.
+const r7 = await runTransfer(24 * 1024 * 1024, "waves-rtt336-loss1pct", {
+  loss: 0.01,
+  latencyMs: 168,
+  watchdogMs: 60000,
+});
+assert(r7.meta.mode === "waves", "waves-rtt336: meta.mode === 'waves'");
+assert(r7.elapsedMs < 25000, `waves-rtt336: completed in ${(r7.elapsedMs / 1000).toFixed(1)}s < 25s`);
+assert(r7.throughputMiBs > 1.8, `waves-rtt336: throughput ${r7.throughputMiBs.toFixed(2)} MiB/s > 1.8 MiB/s`);
+assert(r7.wireOverhead < 1.2, `waves-rtt336: wire overhead ${r7.wireOverhead.toFixed(3)}x < 1.2x`);
 
 console.log("\nALL WAVES TESTS PASS ✅");

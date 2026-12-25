@@ -17,6 +17,9 @@ if (!Number.isInteger(capacityGiB) || capacityGiB < 0 || capacityGiB > 10) throw
 if (dirname(resolve(profile)) !== resolve(tmpdir())) throw new Error('Unexpected temporary profile path');
 let resolveResult;
 let rejectResult;
+const uiSizeMiB = 32;
+// WALLY_LIVE_MIB overrides the live-relay transfer size for slow test links.
+const liveSizeBytes = Math.max(1, Math.round(Number(process.env.WALLY_LIVE_MIB ?? 1) * 1024 * 1024));
 const html = `<!doctype html><meta charset="utf-8"><script type="module">
 import { CheckpointStore } from '/checkpoint-store.js';
 import { createFileManifest, verifyFileChunk } from '/file-manifest.js';
@@ -50,7 +53,7 @@ try {
     await new Promise(resolve => frame.onload=resolve);
     const win=frame.contentWindow, doc=frame.contentDocument;
     const waitFor=async (fn, label) => {
-      for (let i=0; i<(capacity ? 6000 : 1200); i++) {
+      for (let i=0; i<(capacity ? 6000 : live ? 3600 : 1200); i++) {
         const result=await fn(); if (result) return result;
         const host=doc.getElementById('host-status').textContent;
         const guest=doc.getElementById('guest-status').textContent;
@@ -58,7 +61,7 @@ try {
         if (capacity && i && i%600 === 0) await fetch('/progress',{method:'POST',body:'waiting for '+label+' / '+host+' / '+guest});
         await new Promise(r=>setTimeout(r,50));
       }
-      throw new Error('UI timeout: '+label+' / '+doc.getElementById('host-status').textContent+' / '+doc.getElementById('guest-status').textContent);
+      throw new Error('UI timeout: '+label+' / '+doc.getElementById('host-status').textContent+' / '+doc.getElementById('guest-status').textContent+' / '+doc.getElementById('log').textContent.slice(-700));
     };
     const sendStore=await CheckpointStore.open('wally-sender-checkpoints-v1');
     const recvStore=await CheckpointStore.open('wally-receiver-checkpoints-v1');
@@ -66,7 +69,7 @@ try {
       await waitFor(() => !doc.getElementById('recover-file-btn').classList.contains('hidden'), 'recover button');
       doc.getElementById('recover-file-btn').click();
       await waitFor(() => win.testSaved, 'offline UI recovery');
-      check(win.testSaved === 9*1024*1024, 'offline UI output size mismatch');
+      check(win.testSaved === ${uiSizeMiB}*1024*1024, 'offline UI output size mismatch');
     } else {
       const resume=location.search === '?ui2' || location.search === '?live2' || location.search === '?capacity2';
       let checkpoint;
@@ -82,7 +85,7 @@ try {
         const part=new win.Blob([block]);
         input=new win.File(Array(${capacityGiB}*128).fill(part), 'capacity.bin');
       } else {
-        const bytes=new Uint8Array((location.search === '?live' ? 1 : 9)*1024*1024);
+        const bytes=new Uint8Array(location.search.startsWith('?live') ? ${liveSizeBytes} : ${uiSizeMiB}*1024*1024);
         for (let i=0;i<bytes.length;i++) bytes[i]=(i*31+(i>>>8))%251;
         input=new win.File([bytes], 'ui-resume.bin');
       }
@@ -272,6 +275,7 @@ const server = createServer(async (req, res) => {
         }
         return realClick.call(this);
       };
+      ${live ? '' : 'window.__WALLY_NO_WORKER = true;'}
       const pairs=new Map();
       ${live ? '/* Use real WebTransport. */' : ''}
       ${live ? 'if (false)' : ''}
@@ -297,6 +301,8 @@ const server = createServer(async (req, res) => {
   }
   const path = req.url === '/checkpoint-store.js' ? 'web/checkpoint-store.js'
     : req.url === '/client.js' ? 'web/client.js'
+    : req.url === '/worker-client.js' ? 'web/worker-client.js'
+    : req.url === '/transfer-worker.js' ? 'web/transfer-worker.js'
     : req.url === '/webrtc.js' ? 'web/webrtc.js'
     : (req.url === '/file-manifest.js' || req.url === '/shared/file-manifest.js') ? 'shared/file-manifest.js'
     : req.url === '/shared/frames.js' ? 'shared/frames.js'
@@ -307,8 +313,8 @@ const server = createServer(async (req, res) => {
   res.setHeader('content-type', path.endsWith('.wasm') ? 'application/wasm' : 'text/javascript');
   let content=await readFile(join(root, path));
   if (capacityGiB && path === 'web/client.js') content=Buffer.from(content.toString()
-    .replace('const PUMP_RATE_CAP = 512;', 'const PUMP_RATE_CAP = 8192;')
-    .replace('this.rate = this.opts.rate ?? 256;', 'this.rate = 8192;')
+    .replace('const PUMP_RATE_CAP = 1536;', 'const PUMP_RATE_CAP = 8192;')
+    .replace('this.rate = this.opts.rate ?? 512;', 'this.rate = 8192;')
     .replace('onReceiverProgress(p) {', 'onReceiverProgress(p) { return;'));
   res.end(content);
 });

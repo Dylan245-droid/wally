@@ -46,7 +46,7 @@
   </main>
 
   <script type="module">
-    import { WallySender, WallyReceiver, loadWASM } from "./client.js";
+    import { WallySender, WallyReceiver, loadWASM } from "./worker-client.js";
     import { WallyWebRTCSender, WallyWebRTCReceiver } from "./webrtc.js";
     import { CheckpointStore } from "./checkpoint-store.js";
     import { newTransferId } from "./shared/frames.js";
@@ -511,8 +511,9 @@
       }
     });
 
-    // Auto-join if ?room=<id> in URL
-    window.addEventListener("load", () => {
+    // Auto-join if ?room=<id> in URL. Run immediately if the module finished
+    // evaluating after the document load event (top-level await fallback).
+    function initOnLoad() {
       const urlParams = new URLSearchParams(window.location.search);
       if (urlParams.get("room")) {
         log("Found room ID in URL — ready to join");
@@ -523,7 +524,9 @@
       }
       log("WAllY client loaded. This demo requires Chrome/Edge (WebTransport support).");
       refreshCheckpoints().catch(e => log(`Checkpoint list unavailable: ${e.message}`, "error"));
-    });
+    }
+    if (document.readyState === "complete") initOnLoad();
+    else window.addEventListener("load", initOnLoad);
   </script>
 </body>
 </html>

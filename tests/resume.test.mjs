@@ -68,7 +68,7 @@ globalThis.WebTransport = FakeTransport;
 const senderStore = new MemoryStore();
 const receiverStore = new MemoryStore();
 const roomId = 'resume-integration';
-const original = randomBytes(9 * 1024 * 1024);
+const original = randomBytes(12 * 1024 * 1024);
 const file = new Blob([original]);
 let transferId = secureMode ? newTransferId() : undefined;
 let final;

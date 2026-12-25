@@ -18,6 +18,8 @@ Browser B ──┘                                         ├──► Fountai
 ```
 
 - **Transport**: WebTransport datagrams (unreliable, unordered, congestion-controlled QUIC)
+- **Browser engine**: in the UI, the full transfer engine (WebTransport pump, WASM codec, AES-GCM, IndexedDB checkpoints) runs in a dedicated Web Worker. Hidden or minimized tabs clamp main-thread timers and budget CPU; the Worker keeps full timer rate and leaves the UI thread free. `worker-client.js` is the main-thread facade; `client.js` remains runnable directly for tests and the WebRTC fallback.
+- **Pipelining**: each file is split into 8 MiB waves; the next wave's main pass starts immediately while missing symbols of earlier waves are repaired via bitmaps from the receiver (up to 3 waves in flight). Feedback runs every 250 ms; a hole is retried after 800 ms and rescue starts only once the hole count stops shrinking.
 - **Legacy fallback**: WebRTC DataChannels and HTTP signaling remain in the codebase; they are not part of the secure, resumable UI.
 - **Codec**: orbit-fountain (LT + LDPC + HDPC rateless codes) compiled to WASM
 - **Server**: room-based relay with in-memory session state; it forwards datagrams to other sessions in the room without storing file contents. Admission is not currently authenticated or limited to two participants.
@@ -36,7 +38,7 @@ GitHub Actions deploys the VPS relay after both application and relay tests pass
 
 ## Current status and security
 
-The local prototype adds encrypted transport, acknowledged pause, and resumable WebTransport transfers. Completed waves are stored locally and verified before final confirmation; output is saved progressively. Decoding acknowledges a wave immediately and persistence runs in the background, but the final DONE is only sent after every wave is durably stored (`durability: 'strict'`) and the file manifest root is verified. A crash before a wave is persisted simply causes a resume to re-send that wave; the sender keeps its checkpoint until DONE. A sender must select the original file again when resuming. Browser storage may be unavailable, evicted, deleted, or run out of space; in such cases recovery cannot be guaranteed. WASM still runs on the main thread. The share link fragment is `#wally4.<transferId>.<secret>` (secure wire format v3). On completion, verified files up to 128 MiB are downloaded automatically via a Blob; larger files keep the streaming “Enregistrer sous…” picker so a multi-gigabyte transfer is never held in memory. While a fresh result is displayed it is hidden from the stored-copies recovery list (it reappears after reload), avoiding duplicate save buttons for the same file. Because Chrome throttles timers in hidden/minimized tabs, the UI shows a visible warning when the page is hidden and the token bucket retains a bounded burst on wake-up (instead of collapsing to a few symbols per second); keeping both the sender and receiver windows visible is still recommended.
+The local prototype adds encrypted transport, acknowledged pause, and resumable WebTransport transfers. Completed waves are stored locally and verified before final confirmation; output is saved progressively. Decoding acknowledges a wave immediately and persistence runs in the background, but the final DONE is only sent after every wave is durably stored (`durability: 'strict'`) and the file manifest root is verified. A crash before a wave is persisted simply causes a resume to re-send that wave; the sender keeps its checkpoint until DONE. A sender must select the original file again when resuming. Browser storage may be unavailable, evicted, deleted, or run out of space; in such cases recovery cannot be guaranteed. WASM, WebCrypto, IndexedDB writes and the rateless pump run in a dedicated Worker in the browser; the share link fragment is `#wally4.<transferId>.<secret>` (secure wire format v3). On completion, verified files up to 128 MiB are downloaded automatically via a Blob; larger files keep the streaming “Enregistrer sous…” picker so a multi-gigabyte transfer is never held in memory. While a fresh result is displayed it is hidden from the stored-copies recovery list (it reappears after reload), avoiding duplicate save buttons for the same file. The UI still shows a warning when the page is hidden and the token bucket keeps a bounded burst on wake-up, but the Worker engine no longer depends on the foreground tab's timers.
 
 The intended first supported platform is desktop Chrome, with a target of files up to 3 GB and recovery after browser or machine restarts. A simulated 3 GiB transfer passed a Chrome restart, streamed save and full manifest verification; its transport and save picker were simulated, so real two-computer validation remains outstanding. The experimental cryptographic protocol has **not** received independent security review.
 
@@ -95,13 +97,18 @@ wally/
 │   └── src/main.rs
 ├── web/                 # Browser demo
 │   ├── index.html       # Host/Guest UI (auto-detects WebTransport vs WebRTC)
+│   ├── worker-client.js # Main-thread facade (Worker RPC or direct fallback)
+│   ├── transfer-worker.js # Dedicated Worker hosting the transfer engine
 │   ├── client.js        # WallySender/WallyReceiver (WebTransport datagrams)
+│   ├── checkpoint-store.js # Encrypted IndexedDB checkpoints
 │   ├── webrtc.js        # WebRTC fallback sender/receiver
 │   ├── serve.mjs        # HTTP signaling + static file server
 │   ├── pkg/             # orbit-transfer-wasm (compiled WASM)
 │   └── dist/            # TS bindings
 ├── shared/
-│   └── frames.js        # Datagram framing protocol (META/FRAGMENT/DONE)
+│   ├── frames.js        # Datagram framing protocol (META/FRAGMENT/DONE)
+│   ├── secure-transfer.js # X25519/HKDF/AES-GCM datagram layer (v3)
+│   └── file-manifest.js # Per-wave SHA-256 manifest
 ├── api/
 │   └── index.js         # Vercel serverless function (WebRTC deployment)
 ├── vercel.json          # Vercel deployment config
@@ -144,16 +151,21 @@ Historical results from simulated datagram loss, not a current benchmark or a gu
 | 10 MB   | 8 KB   | 5%   | 1.31x    | ✅     |
 | 10 MB   | 8 KB   | 0%   | 1.00x    | ✅     |
 
-Current simulated benchmarks (25 Dec 2026, Node.js mock transport in `tests/waves.test.mjs`, 12 MiB / 2 waves, not an Internet measurement):
+Current simulated benchmarks (25 Dec 2026, Node.js mock transport in `tests/waves.test.mjs` unless noted; these are local simulations, not Internet measurements):
 
-| Scenario | Time | Throughput | Wire overhead (measured sent fragments) |
-|----------|------|------------|------------------------------------------|
-| 0% loss | 11.4 s | 1.05 MiB/s | 1.000x |
-| 1% simulated loss | 12.1 s | 0.99 MiB/s | 1.035x |
-| 2% simulated loss | 12.4 s | 0.97 MiB/s | 1.076x |
-| path B outage | 12.3 s | 0.97 MiB/s | 1.138x |
+| Scenario | Time | Throughput | Wire overhead (measured sent fragments/bytes) |
+|----------|------|------------|-----------------------------------------------|
+| 12 MiB, 0% loss | 4.2 s | 2.89 MiB/s | 1.000x |
+| 12 MiB, 1% simulated loss | 5.3 s | 2.28 MiB/s | 1.039x |
+| 12 MiB, 2% simulated loss | 5.3 s | 2.27 MiB/s | 1.078x |
+| path B outage | 6.3 s | 1.89 MiB/s | 1.313x |
+| 24 MiB, 336 ms RTT + 1% loss | 8.9 s | 2.71 MiB/s | 1.042x |
+| secure + resume, 12 MiB, 0% loss | 4.4 s | 2.72 MiB/s | 1.043x (encrypted bytes) |
+| secure + resume, 12 MiB, 2% loss | 6.5 s | 1.84 MiB/s | 1.123x |
+| secure + resume, 24 MiB, 336 ms RTT + 1% loss | 10.6 s | 2.27 MiB/s | 1.095x |
+| Chrome headless Worker, 24 MiB, 336 ms RTT + 1% loss | 9.3 s | 2.59 MiB/s | — |
 
-The pre-fix code needed 84 s (0.14 MiB/s) for the 2% loss case after the pacing loop collapsed to 32 syms/s. The secure, resumable path adds AES-GCM and checkpoints: in a local mock run 12 MiB took 8.5 s without loss (1.41 MiB/s; encrypted wire bytes 1.043x payload) and 9.9 s at 2% loss (1.22 MiB/s; 1.121x). These figures are local simulations; a two-machine Internet run with the fixed pacing is still required (the 1 Dec 2026 real run collapsed after ~10 minutes for reasons that included the pacing bug and line conditions).
+The pre-fix code needed 84 s (0.14 MiB/s) for the 12 MiB / 2% loss case after the pacing loop collapsed to 32 syms/s. The target for the current work is a sustained **1.5 MiB/s useful** even with the two browser windows not simultaneously visible; a real two-machine Internet run is still required (and the 1 Dec 2026 real run collapsed after ~10 minutes for reasons that included the pacing bug and line conditions).
 
 ## Related Work
 

@@ -53,10 +53,10 @@ export class CheckpointStore {
     const key = await request(store.get('storage-key'));
     if (!key) store.add(candidate, 'storage-key');
     await done;
-    return new CheckpointStore(db, key ?? candidate);
+    return new CheckpointStore(db, key ?? candidate, name);
   }
 
-  constructor(db, key) { this.db = db; this.key = key; }
+  constructor(db, key, name = DB_NAME) { this.db = db; this.key = key; this.name = name; }
 
   async ensureCapacity(requiredBytes) {
     if (!Number.isSafeInteger(requiredBytes) || requiredBytes < 0) throw new TypeError('Invalid required storage');

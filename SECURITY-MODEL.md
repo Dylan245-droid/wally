@@ -23,6 +23,8 @@ Ces propriétés dépendent de l'utilisation correcte du lien secret et de l'int
 
 Les checkpoints locaux sont chiffrés avec AES-GCM et une clé non extractible conservée dans IndexedDB. Les identifiants de transfert et indices de vagues restent visibles dans la structure locale de la base. Les écritures de checkpoint demandent une durabilité `strict` ; c'est une indication au navigateur et au système, pas une garantie absolue contre toute panne matérielle.
 
+Le moteur de transfert s'exécute dans un Web Worker de même origine en production ; cela ne change pas la frontière de confiance (le code JavaScript servi par l'origine reste supposé intègre) mais retire la dépendance aux timers du thread principal en arrière-plan.
+
 La reconstruction d'une vague est acquittée dès qu'elle est décodée, puis sa vérification SHA-256 et son écriture chiffrée durable sont effectuées en arrière-plan (au plus trois vagues en attente ; la lecture des datagrammes est ralentie au-delà). La confirmation finale `DONE` n'est envoyée qu'après l'achèvement de toutes les écritures durables et la vérification de la racine du manifeste. Une coupure entre décodage et écriture durable fait donc simplement rejouer cette vague lors d'une reprise : l'émetteur conserve son checkpoint tant que `DONE` n'est pas reçu.
 
 Pour un fichier reçu de 128 Mio ou moins, l'interface reconstitue un Blob en mémoire après déchiffrement et vérification des vagues, puis déclenche le téléchargement automatique. Au-delà, l'écriture reste progressive via le sélecteur de fichier (« Enregistrer sous… ») afin de ne pas charger le fichier entier en mémoire. Le résultat fraîchement affiché est masqué de la liste des copies locales jusqu'au rechargement de la page ; la copie reste supprimable ensuite.
