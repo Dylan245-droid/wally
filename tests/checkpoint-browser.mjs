@@ -125,6 +125,14 @@ try {
             await new Promise(r=>setTimeout(r,1000));
           }
         } else await waitFor(() => doc.getElementById('host-status').textContent === 'Complete' && doc.getElementById('guest-status').textContent === 'Complete!', 'resumed UI transfer');
+        if (!capacity) {
+          await waitFor(() => win.__lastDownload?.name === input.name && win.__lastDownload?.size === input.size, 'automatic download');
+          check(win.__downloadError === undefined, 'automatic download failed: ' + win.__downloadError);
+          const recoverOptions = Array.from(doc.getElementById('recover-select').options).map(o => o.value);
+          const activeId = (typeof checkpoint !== 'undefined' && checkpoint) ? checkpoint.id : null;
+          check(activeId ? !recoverOptions.includes(activeId) : doc.getElementById('recover-label').classList.contains('hidden'),
+            'active result duplicates the recovery panel');
+        }
         doc.getElementById('save-file-btn').click();
         await waitFor(() => win.testSaved, 'UI streamed save');
         check(win.testSaved === input.size, 'UI saved file size mismatch');
@@ -253,6 +261,17 @@ const server = createServer(async (req, res) => {
     if (live) source = source.replace('https://127.0.0.1:4443', 'https://wally.nounconcept.com');
     const fake = `<script>
     (() => {
+      window.__lastDownload = null;
+      const realClick = HTMLAnchorElement.prototype.click;
+      HTMLAnchorElement.prototype.click = function() {
+        if (this.hasAttribute('download')) {
+          const href = this.href, name = this.download;
+          fetch(href).then(r => r.blob()).then(b => { window.__lastDownload = { name, size: b.size }; })
+            .catch(e => { window.__downloadError = String(e); });
+          return;
+        }
+        return realClick.call(this);
+      };
       const pairs=new Map();
       ${live ? '/* Use real WebTransport. */' : ''}
       ${live ? 'if (false)' : ''}

@@ -132,6 +132,21 @@
     let senderSessions = new Map();
     let receiverSessions = new Map();
     let shownVerificationCode = null;
+    // Completed session currently displayed as the fresh result: hide it from
+    // the "Fichiers reçus sur cet ordinateur" recovery list until reload, so
+    // the user does not see two save buttons for the same file.
+    let activeReceiverResultId = null;
+    const AUTO_DOWNLOAD_MAX_BYTES = 128 * 1024 * 1024;
+
+    function startDownload(url, name) {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = name;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
 
     const WT_SERVER =
       location.hostname === "localhost" || location.hostname === "127.0.0.1"
@@ -187,7 +202,9 @@
       for (const [id, s] of senderSessions) resumeSelect.add(new Option(`${s.meta.filename} — ${new Date(s.createdAt).toLocaleString()}`, id));
       if (senderSessions.has(selected)) resumeSelect.value = selected;
       resumeLabel.classList.toggle("hidden", senderSessions.size === 0);
-      receiverSessions = new Map((await (await getCheckpointStore("receiver")).listSessions()).filter(s => s.value?.role === "receiver" && s.value.complete).map(s => [s.id, s.value]));
+      receiverSessions = new Map((await (await getCheckpointStore("receiver")).listSessions())
+        .filter(s => s.value?.role === "receiver" && s.value.complete && s.id !== activeReceiverResultId)
+        .map(s => [s.id, s.value]));
       recoverSelect.replaceChildren();
       for (const [id, s] of receiverSessions) recoverSelect.add(new Option(`${s.meta.filename} — ${new Date(s.createdAt).toLocaleString()}`, id));
       for (const element of [recoverLabel, recoverFileBtn, deleteRecoveredBtn]) element.classList.toggle("hidden", receiverSessions.size === 0);
@@ -349,6 +366,10 @@
     async function startReceiver(roomId, secure) {
       const loss = parseInt(lossSlider.value) / 100;
       guestStatusEl.textContent = "Connecting...";
+      activeReceiverResultId = null;
+      saveAction = null;
+      saveUrl = null;
+      document.getElementById("save-file-btn").classList.add("hidden");
       if (HAS_WEBTRANSPORT) await requestPersistentStorage();
       const store = HAS_WEBTRANSPORT ? await getCheckpointStore("receiver") : null;
 
@@ -373,28 +394,45 @@
           if (r.saveTo) {
             saveName = r.meta.filename;
             saveAction = r.saveTo;
+            activeReceiverResultId = receiver?.transferId ?? null;
             const btn = document.getElementById("save-file-btn");
-            btn.textContent = `💾 Save ${saveName}`;
+            btn.textContent = "💾 Enregistrer sous…";
             btn.classList.remove("hidden");
             refreshCheckpoints().catch(e => log(`Checkpoint list unavailable: ${e.message}`, "error"));
+            // Auto-download small/medium files by streaming the verified
+            // checkpoint into a Blob. Bigger files keep the streaming
+            // showSaveFilePicker path so a 3 GiB transfer never sits in RAM.
+            if (r.meta.payloadLength <= AUTO_DOWNLOAD_MAX_BYTES) {
+              (async () => {
+                const parts = [];
+                await r.saveTo({ createWritable: async () => ({
+                  write: async (bytes) => { parts.push(bytes); },
+                  close: async () => {},
+                  abort: async () => {},
+                }) });
+                const url = URL.createObjectURL(new Blob(parts));
+                startDownload(url, saveName);
+                setTimeout(() => URL.revokeObjectURL(url), 60000);
+                log(`Téléchargement automatique lancé : ${saveName}`);
+              })().catch(e => log(`Téléchargement automatique impossible : ${e.message}`, "warning"));
+            } else {
+              log("Fichier volumineux : utilisez « Enregistrer sous… » pour l’écriture progressive.", "info");
+            }
             return;
           }
 
-          // Attempt auto-download (desktop usually allows it), but keep the
-          // blob URL alive and show the Save button for mobile Chrome where
-          // programmatic downloads are blocked without a fresh gesture.
+          // Non-resumable path: attempt auto-download (desktop usually allows
+          // it), but keep the blob URL alive and show the Save button for
+          // mobile Chrome where programmatic downloads need a fresh gesture.
+          activeReceiverResultId = receiver?.transferId ?? null;
           const blob = new Blob([r.payload]);
           saveUrl = URL.createObjectURL(blob);
           saveName = r.meta.filename;
           const btn = document.getElementById("save-file-btn");
-          btn.textContent = `💾 Save ${saveName}`;
+          btn.textContent = "💾 Enregistrer sous…";
           btn.classList.remove("hidden");
-          const a = document.createElement("a");
-          a.href = saveUrl;
-          a.download = saveName;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
+          startDownload(saveUrl, saveName);
+          refreshCheckpoints().catch(e => log(`Checkpoint list unavailable: ${e.message}`, "error"));
         },
         ...(HAS_WEBTRANSPORT ? { secure, checkpoint: { store, roomId } } : { signalingUrl: HTTP_SERVER, roomId }),
       });
