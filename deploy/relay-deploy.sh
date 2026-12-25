@@ -13,7 +13,7 @@ mkdir -p "$base"
 exec 9>"$base/deploy.lock"
 flock -x 9
 if [ ! -d "$repo" ]; then git init --bare -q "$repo"; fi
-git -C "$repo" fetch -q --depth=1 https://github.com/Dylan245-droid/wally.git refs/heads/main:refs/remotes/origin/main
+git -C "$repo" fetch -q --depth=1 https://github.com/Dylan245-droid/wally.git +refs/heads/main:refs/remotes/origin/main
 head=$(git -C "$repo" rev-parse refs/remotes/origin/main)
 [ "$requested" = "$head" ] || { echo 'Refusing an outdated revision' >&2; exit 1; }
 tree=$(git -C "$repo" rev-parse "$requested:server")
