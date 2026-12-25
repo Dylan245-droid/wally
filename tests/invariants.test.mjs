@@ -16,6 +16,20 @@ assert.equal(limitedSender.rate, 256, 'sender-side processing limits must not ca
 limitedSender.lastProgress = { fed: 0, frag: 0, sent: 0, t: performance.now() - 1000 };
 limitedSender.onReceiverProgress({ fed: 5, frag: 40 });
 assert.equal(limitedSender.rate, 128, 'observed waste must still reduce the pacing rate');
+const moderateWaste = new WallySender();
+moderateWaste.rate = 256;
+moderateWaste.nseq = 4;
+moderateWaste.sent = 256;
+moderateWaste.lastProgress = { fed: 0, frag: 0, sent: 0, t: performance.now() - 1000 };
+moderateWaste.onReceiverProgress({ fed: 240, frag: 1040 }); // ~7.7 % waste
+assert.ok(moderateWaste.rate >= 256, 'mild loss/waste must not collapse the pacing rate');
+const floorSender = new WallySender();
+floorSender.rate = 128;
+floorSender.nseq = 4;
+floorSender.sent = 128;
+floorSender.lastProgress = { fed: 0, frag: 0, sent: 0, t: performance.now() - 1000 };
+floorSender.onReceiverProgress({ fed: 10, frag: 400 }); // 90 % waste
+assert.equal(floorSender.rate, 128, 'severe waste respects the 0.5 MiB/s pacing floor');
 const bytes = new Uint8Array(8192).map((_, i) => i % 251);
 const encoder = new Fountain(bytes, 4096);
 const meta = { filename: 'test.bin', payloadLength: encoder.payloadLen(), symbolSize: encoder.symbolSize(),

@@ -61,15 +61,29 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // the flood stopped, when the queues drained. Stay well inside the range the
 // pipe actually delivers and let the pump grow on real drain evidence.
 const PUMP_RATE_CAP = 512;
+// Never let the pump collapse below 0.5 MiB/s of symbol payload. The old
+// AIMD floor of 32 syms/s (0.125 MiB/s) was reached after ~1.5 s of mild loss:
+// rescue duplicates counted as "waste", halving the rate every 500 ms even
+// though the line was healthy.
+const PUMP_RATE_FLOOR = 128;
 // One-step bounded blind probe: when PROGRESS frames go missing we raise the
 // rate once to a safe ceiling. Exponential ×1.5 climbing fed the flood spiral
 // (no PROGRESS → blast → receiver's return path chokes → still no PROGRESS).
 const BLIND_PROBE_RATE = 256;
-// During rescue the redundancy is INTENTIONAL (chasing the missing esi).
-// Honest distinct metrics make waste look like 80–100% there — backing off
-// normally would slow the wave to a crawl (loss-2% test: rescue pinned at
-// the 32 floor never finished inside the test watchdog). Hold this floor.
-const RESCUE_RATE_FLOOR = 128;
+// Only a severe loss/congestion signal backs off. At 1–2 % fragment loss the
+// observed fragment waste is ~6–8 %; the bitmap rescue absorbs it.
+const SEVERE_WASTE = 0.35;
+// Receiver silence handling: the receiver announces itself every 300 ms and
+// reports progress every 500 ms. A disconnected receiver must not keep the
+// sender pouring datagrams into the void (Dec 1 run: 34 500 wasted datagrams
+// in 3.5 min after the receiver tab closed).
+const RECEIVER_SILENT_MS = 4000;
+const RECEIVER_GONE_MS = 25000;
+// Rescue feedback freshness: wait for a bitmap emitted after the main pass
+// instead of chasing the stale snapshot (which re-sent 125–400 in-flight
+// symbols per wave even with zero loss).
+const RESCUE_BITMAP_GRACE_MS = 850;
+const RESCUE_BITMAP_WAIT_MS = 650;
 
 // Load wasm once.
 let wasmReady = null;
@@ -144,6 +158,7 @@ export class WallySender {
     // Receiver presence (KEEPALIVE announcements) + completion flag.
     this.receiverAlive = false;
     this.lastReceiverSeen = 0;
+    this.silenceLoggedAt = 0;
     // Rateless pump: receiver-driven AIMD pacing. `rate` = symbols/s,
     // steered by PROGRESS frames from the receiver (drain rate + waste).
     this.rate = 256; // initial probe (symbols/s)
@@ -242,9 +257,9 @@ export class WallySender {
           if (!scoped || scoped.id !== this.transferId) continue;
           data = scoped.frame;
         }
+        this.lastReceiverSeen = performance.now();
         if (data.length === 1 && data[0] === FRAME_KEEPALIVE) {
           this.receiverAlive = true;
-          this.lastReceiverSeen = performance.now();
           if (this.pathSeen) this.pathSeen[idx] = performance.now();
           continue;
         }
@@ -278,9 +293,12 @@ export class WallySender {
    * Rateless pump — receiver-driven AIMD, no per-symbol ACKs:
    * the receiver reports its counters; the sender inferences from deltas.
    *   drain = distinct symbols consumed / s            (throughput steering)
-   *   waste = wire bytes that produced nothing         (congestion signal)
-   * waste small AND drain keeping up → probe up (×1.25/epoch)
-   * waste appears                  → back off (×0.5), floor 32 syms/s
+   *   waste = useful fragments that produced no new symbol (loss/congestion)
+   * Mild waste (ordinary loss the fountain rescue absorbs) must NOT spiral the
+   * rate down to the floor: only severe waste (>35 %) halves it, and never
+   * below PUMP_RATE_FLOOR. Duplicate fragments of already-complete symbols
+   * are excluded by the receiver (usefulFragments), so intentional rescue
+   * re-emissions no longer masquerade as congestion.
    */
   onReceiverProgress(p) {
     const now = performance.now();
@@ -308,25 +326,23 @@ export class WallySender {
     if (drain > this.rate) {
       // Receiver consumes faster than we send — cover its drain.
       this.rate = Math.min(PUMP_RATE_CAP, drain * 1.1);
-    } else if (waste >= 0.02) {
-      // Redundancy produces nothing new: back off (congestion signal).
-      this.rate = Math.max(32, this.rate * 0.5);
+    } else if (waste >= SEVERE_WASTE) {
+      // Sustained severe loss/congestion only.
+      this.rate = Math.max(PUMP_RATE_FLOOR, this.rate * 0.5);
     } else if (produced < 0.7 * prev) {
       // A sender limited by CPU or browser scheduling cannot reach its target
       // rate. Reducing that target again would trap it at the minimum, even
-      // though the network is not exhibiting waste in this window.
+      // though the network is not exhibiting severe waste in this window.
       this.rate = prev;
     } else if (drain >= 0.9 * prev) {
-      // Drain keeps up with our rate: safe to probe upward.
-      this.rate = Math.min(PUMP_RATE_CAP, this.rate * 1.25);
+      // Drain keeps up with our rate: probe upward (more cautiously when
+      // moderate waste is present).
+      this.rate = Math.min(PUMP_RATE_CAP, this.rate * (waste <= 0.10 ? 1.25 : 1.1));
     } else {
-      // Waste looks zero but the drain doesn't follow our rate (hidden
-      // congestion — buffers absorbing at the relay/OS): recede slowly.
-      this.rate = Math.max(32, this.rate * 0.9);
+      // Mild lag without severe waste: hold steady instead of decaying.
+      this.rate = prev;
     }
-
-    // Rescue clamp: chase-rate never collapses below the rescue floor.
-    if (this.rescuing) this.rate = Math.max(RESCUE_RATE_FLOOR, this.rate);
+    this.rate = Math.max(PUMP_RATE_FLOOR, Math.min(PUMP_RATE_CAP, this.rate));
 
     if (now - this.lastPumpLog > 2000) {
       this.lastPumpLog = now;
@@ -337,6 +353,15 @@ export class WallySender {
     }
   }
 
+  /** Missing local ESIs from a bitmap snapshot. */
+  holesFromBits(bits, kLocal) {
+    const holes = [];
+    for (let lesi = 0; lesi < kLocal; lesi++) {
+      if ((bits[lesi >> 3] & (1 << (lesi & 7))) === 0) holes.push(lesi);
+    }
+    return holes;
+  }
+
   /**
    * Fresh WAVEBITMAP feedback for a wave → missing local esi.
    * Returns the hole array (possibly empty), or null when the bitmap is
@@ -345,11 +370,20 @@ export class WallySender {
   bitmapHoles(wave, kLocal, maxAgeMs = 3000) {
     const bmp = this.waveBitmap?.[wave];
     if (!bmp || performance.now() - bmp.at > maxAgeMs) return null;
-    const holes = [];
-    for (let lesi = 0; lesi < kLocal; lesi++) {
-      if ((bmp.bits[lesi >> 3] & (1 << (lesi & 7))) === 0) holes.push(lesi);
+    return this.holesFromBits(bmp.bits, kLocal);
+  }
+
+  /** Wait for a WAVEBITMAP snapshot newer than `since` (or wave completion). */
+  async waitForBitmap(wave, since, timeoutMs = RESCUE_BITMAP_WAIT_MS) {
+    const deadline = performance.now() + timeoutMs;
+    for (;;) {
+      if (this.waveFlags[wave] || this.done) return this.waveBitmap?.[wave] ?? null;
+      const bmp = this.waveBitmap?.[wave];
+      if (bmp && bmp.at > since) return bmp;
+      const remain = deadline - performance.now();
+      if (remain <= 0) return bmp ?? null;
+      await sleep(Math.min(40, Math.max(1, remain)));
     }
-    return holes;
   }
   /** Sends datagrams via WebTransport datagrams writable. */
   async sendDatagram(data) {
@@ -402,8 +436,11 @@ export class WallySender {
   /** Writes a small control frame to EVERY connected path (META, wave
    * headers, re-announces): tiny volume, and redundancy keeps control
    * alive even on the path the bulk traffic is not using. */
-  async broadcast(data) {
-    const scoped = this.secure ? await this.secure.seal(data) : encodeTransfer(this.transferId, data);
+  async broadcast(data, { long = false } = {}) {
+    // META always uses the long header so a receiver that just (re)joined can
+    // learn our epoch/public key before decrypting traffic.
+    const forceLong = long || data[0] === FRAME_META;
+    const scoped = this.secure ? await this.secure.seal(data, { short: !forceLong }) : encodeTransfer(this.transferId, data);
     let written = 0;
     let lastError;
     for (let i = 0; i < this.sessions.length; i++) {
@@ -416,7 +453,7 @@ export class WallySender {
 
   async acknowledgeDone() {
     const payload = new Uint8Array([FRAME_DONE_ACK]);
-    const frame = this.secure ? await this.secure.seal(payload) : encodeTransfer(this.transferId, payload);
+    const frame = this.secure ? await this.secure.seal(payload, { short: true }) : encodeTransfer(this.transferId, payload);
     for (let i = 0; i < this.sessions.length; i++) {
       let writer = this.activeWrites[i];
       let acquired = false;
@@ -542,18 +579,19 @@ export class WallySender {
         `Sending META: ${this.meta.payloadLength} B, K=${Number(this.encoder.k())}`
       );
     }
-    await this.broadcast(metaFrame);
+    await this.broadcast(metaFrame, { long: true });
     const metaDeadline = performance.now() + (previous ? 180000 : 20000);
     while (!this.metaAcknowledged && performance.now() < metaDeadline) {
       this.checkCancelled();
       await sleep(400);
-      if (!this.metaAcknowledged) await this.broadcast(metaFrame);
+      if (!this.metaAcknowledged) await this.broadcast(metaFrame, { long: true });
     }
     if (!this.metaAcknowledged) throw new Error("Receiver did not acknowledge META (protocol v2 required)");
     // The receiver may reload while the sender is still active. Re-announce
-    // metadata so a fresh receiver can restore its checkpoint in the same room.
+    // metadata (long header) so a fresh receiver can learn our key and restore
+    // its checkpoint in the same room.
     metaTimer = setInterval(() => {
-      if (!this.done) this.broadcast(metaFrame).catch(e => this.opts.onLog(`META retry failed: ${e.message}`));
+      if (!this.done) this.broadcast(metaFrame, { long: true }).catch(e => this.opts.onLog(`META retry failed: ${e.message}`));
     }, 1000);
 
     const start = performance.now();
@@ -582,7 +620,9 @@ export class WallySender {
         const endOffset = Math.min(payloadLength, (w + 1) * waveLen);
         const slice = isBlob ? new Uint8Array(await payload.slice(startOffset, endOffset).arrayBuffer())
           : payload.subarray(startOffset, endOffset);
-        if (manifest && await hashBytes(slice) !== manifest.hashes[w]) throw new Error(`Source file changed at wave ${w + 1}`);
+        // Source integrity was established by createFileManifest() above (and
+        // its root compared with the saved manifest on resume). Re-hashing
+        // every wave here doubled the full-file read/hash pass for nothing.
         const encoder = new Fountain(slice, WAVE_SYMBOL_SIZE);
         this.waveEncoder = encoder;
         const kLocal = Number(encoder.k());
@@ -621,38 +661,59 @@ export class WallySender {
           this.sent += 1;
         }
 
-        // Rateless rescue, bitmap-first: the receiver reports its seen-set
-        // (WAVEBITMAP every 500 ms) so we inject ONLY the missing holes.
-        // Measured (run 11:19): blind re-emission of all esi cost 30-140 s of
-        // tail per wave — 60% of the whole transfer — to fetch 1-16
-        // stragglers. Fallback: round-robin over ALL esi when the bitmap is
-        // absent, stale (>3 s), or empty (also re-announces the header).
+        // Rateless rescue, bitmap-first and stale-safe: the receiver reports
+        // its seen-set (WAVEBITMAP every 500 ms). Only act on a snapshot that
+        // postdates the end of the main pass, and wait for a newer snapshot
+        // before acting again. Chasing an in-flight-era bitmap used to re-send
+        // 125-400 already-arrived symbols per wave and fed the "waste" signal
+        // that collapsed the pump.
         this.rescuing = true;
+        const mainPassEnd = performance.now();
         let guard = 0; // extra symbols emitted this wave
         let rr = 0; // round-robin cursor (fallback mode)
         let bitmapPasses = 0;
         let bitmapHoles = 0;
+        let actedAt = 0;
+        // Grace: WAVEDONE is now sent right after decode (persistence is not on
+        // the critical path), so a healthy wave exits here before any rescue.
+        await this.waitForBitmap(w, mainPassEnd, RESCUE_BITMAP_GRACE_MS);
         while (!this.waveFlags[w] && !this.done && guard < 4 * kLocal) {
-          const holes = this.bitmapHoles(w, kLocal);
-          if (holes && holes.length > 0 && holes.length < kLocal) {
-            for (const lesi of holes) {
-              if (this.waveFlags[w] || this.done) break;
-              await this.acquireSlot();
-              const sym = encoder.encodeSymbol(lesi);
-              await this.sendSymbolRR(baseEsi + lesi, sym);
-              this.sent += 1;
+          const snap = this.waveBitmap[w];
+          const fresh = snap && performance.now() - snap.at <= 3000;
+          if (fresh && snap.at > actedAt) {
+            actedAt = snap.at;
+            const holes = this.holesFromBits(snap.bits, kLocal);
+            if (holes.length > 0 && holes.length < kLocal) {
+              for (const lesi of holes) {
+                if (this.waveFlags[w] || this.done) break;
+                await this.acquireSlot();
+                const sym = encoder.encodeSymbol(lesi);
+                await this.sendSymbolRR(baseEsi + lesi, sym);
+                this.sent += 1;
+              }
+              bitmapPasses += 1;
+              bitmapHoles += holes.length;
+              guard += holes.length;
+              if (bitmapPasses === 1 || bitmapPasses % 20 === 0) {
+                this.opts.onLog(
+                  `wave ${w + 1}: bitmap rescue — ${holes.length} hole(s) injected (pass ${bitmapPasses})`
+                );
+              }
+              if (!this.waveFlags[w] && !this.done) {
+                await this.waitForBitmap(w, snap.at, RESCUE_BITMAP_WAIT_MS);
+              }
+              continue;
             }
-            bitmapPasses += 1;
-            bitmapHoles += holes.length;
-            guard += holes.length;
-            if (bitmapPasses === 1 || bitmapPasses % 20 === 0) {
-              this.opts.onLog(
-                `wave ${w + 1}: bitmap rescue — ${holes.length} hole(s) injected (pass ${bitmapPasses})`
-              );
+            if (holes.length === 0) {
+              // Every symbol is seen: the ack should be in flight. Wait for it
+              // instead of flooding duplicates.
+              if (!this.waveFlags[w] && !this.done) await this.waitForBitmap(w, snap.at, RESCUE_BITMAP_WAIT_MS);
+              continue;
             }
-            // Don't re-read the same snapshot in a tight loop: give the next
-            // bitmap tick (~500 ms) time to land, WAVEDONE x3 included.
-            if (!this.waveFlags[w] && !this.done) await sleep(250);
+            // holes.length === kLocal: header not armed yet or every symbol
+            // missing — fall through to paced round-robin + header re-announce.
+          } else if (fresh && snap.at <= actedAt) {
+            await this.waitForBitmap(w, actedAt, RESCUE_BITMAP_WAIT_MS);
             continue;
           }
           // Fallback: re-cycle ALL esi round-robin (0,1,2,…<kLocal) — random
@@ -670,9 +731,9 @@ export class WallySender {
               `wave ${w + 1}: rescue — ${guard} extra symbols emitted`
             );
           }
-          if (rr % kLocal === 0) {
+          if (rr % 256 === 0) {
             // A lost WAVE header (x3 miss) silently dead-ends a wave;
-            // re-announce on EVERY rescue cycle, not just once.
+            // re-announce periodically (and on every full rescue cycle).
             this.opts.onLog(`wave ${w + 1}: re-announcing wave header`);
             await this.broadcast(header);
             await this.broadcast(header);
@@ -826,6 +887,20 @@ export class WallySender {
 
     for (;;) {
       this.checkCancelled();
+      if (this.lastReceiverSeen) {
+        const silentFor = performance.now() - this.lastReceiverSeen;
+        if (silentFor > RECEIVER_SILENT_MS) {
+          if (!this.silenceLoggedAt || performance.now() - this.silenceLoggedAt > 5000) {
+            this.silenceLoggedAt = performance.now();
+            this.opts.onLog(`Receiver silent for ${(silentFor / 1000).toFixed(1)} s — waiting for it to return`);
+          }
+          if (silentFor > RECEIVER_GONE_MS) {
+            throw new Error("Receiver stopped responding — transfer kept for resume");
+          }
+          await sleep(200);
+          continue;
+        }
+      }
       const need = 1000 / this.rate; // ms per slot
       const now = performance.now();
       this.rateAcc += (now - this.pumpClock) / need;
@@ -844,7 +919,7 @@ export class WallySender {
     if (nseq <= 1) {
       // Fits in a single datagram
       const frag = encodeFragment(esi, 0, 1, 0, symbol);
-      const scoped = this.secure ? await this.secure.seal(frag) : encodeTransfer(this.transferId, frag);
+      const scoped = this.secure ? await this.secure.seal(frag, { short: true }) : encodeTransfer(this.transferId, frag);
       await write.write(scoped);
       this.metrics.bytesSent += scoped.length;
       this.metrics.fragmentsSent += 1;
@@ -854,7 +929,7 @@ export class WallySender {
       const encrypted = this.secure ? await Promise.all(Array.from({ length: nseq }, (_, i) => {
         const offset = i * maxPayload;
         const chunk = symbol.subarray(offset, offset + maxPayload);
-        return this.secure.seal(encodeFragment(esi, i, nseq, offset, chunk));
+        return this.secure.seal(encodeFragment(esi, i, nseq, offset, chunk), { short: true });
       })) : null;
       for (let i = 0; i < nseq; i++) {
         const offset = i * maxPayload;
@@ -930,7 +1005,12 @@ export class WallyReceiver {
     this.pending = null; // wave -> early symbols awaiting their WAVE header
     this.pendingCount = 0;
     this.savedWaves = new Set();
+    this.persistQueue = new Set(); // in-flight durable wave writes
     this.receiveFailure = null;
+    // Monotonic count of fragments belonging to not-yet-seen symbols. The
+    // sender's pump uses this instead of raw received fragments so duplicate
+    // rescue traffic for already-complete symbols is not mistaken for waste.
+    this.usefulFragments = 0;
 
     // Fragmentation reassembly: esi -> { parts: Map<seq, Uint8Array>, total, complete }
     this.reassembly = new Map();
@@ -1017,7 +1097,7 @@ export class WallyReceiver {
         // inflated by rescue duplicates and lie to the AIMD (the 10:16 run's
         // flood phases showed waste ≈ 0% because dupes masked the truth).
         const fed = this.waved ? this.distinct : this.fed;
-        this.sendDatagram(encodeProgress(fed, this.received, this.maxEsiSeen));
+        this.sendDatagram(encodeProgress(fed, this.usefulFragments, this.maxEsiSeen));
 
         // Bitmap feedback: which local esi of the highest armed, incomplete
         // wave have arrived — the sender's rescue then targets ONLY the
@@ -1066,6 +1146,17 @@ export class WallyReceiver {
   /** One per-path read loop: dispatch frames to the shared receiver state. */
   async readLoop(reader, tag) {
     while (true) {
+      // Bound waves waiting for durable storage: backpressure the datagram
+      // reader instead of letting reconstructed waves pile up in memory.
+      if (this.persistQueue.size >= 3) {
+        const pending = [...this.persistQueue];
+        await Promise.race([
+          Promise.allSettled(pending),
+          sleep(100),
+        ]);
+        if (this.receiveFailure) throw this.receiveFailure;
+        continue;
+      }
       const { done, value } = await reader.read();
       if (done) {
         this.opts.onLog(`Datagram stream ended (path ${tag})`);
@@ -1204,6 +1295,7 @@ export class WallyReceiver {
       `META: ${this.meta.payloadLength} B, K=${this.meta.k}, symSize=${this.meta.symbolSize}`
     );
 
+    this.usefulFragments = 0;
     this.waved = this.meta.mode === "waves";
     if (this.waved) {
       // One Decoder per wave, armed when its FRAME_WAVE header arrives.
@@ -1283,6 +1375,12 @@ export class WallyReceiver {
     if (!frag) return;
     if ((!this.waved && frag.esi >= this.meta.budget) ||
         (this.waved && Math.floor(frag.esi / this.meta.k) >= this.meta.totalWaves)) return;
+    if (this.waved) {
+      // Late rescue copies of a finished wave carry nothing: skip reassembly.
+      const wi = Math.floor(frag.esi / this.meta.k);
+      const st = this.waves.get(wi);
+      if (st?.complete) return;
+    }
     this.received += 1;
     if (frag.esi > this.maxEsiSeen) this.maxEsiSeen = frag.esi;
 
@@ -1308,6 +1406,15 @@ export class WallyReceiver {
 
     entry.parts.set(frag.seq, frag.payload);
     entry.received += 1;
+    // Useful = contributes to a symbol not already accepted by its decoder.
+    if (!this.waved) {
+      this.usefulFragments += 1;
+    } else {
+      const wi = Math.floor(frag.esi / this.meta.k);
+      const st = this.waves.get(wi);
+      const local = frag.esi - wi * this.meta.k;
+      if (!st || (!st.complete && !st.seen?.has(local))) this.usefulFragments += 1;
+    }
 
     // If this was a single-fragment symbol, feed immediately
     if (frag.nseq === 1) {
@@ -1411,7 +1518,6 @@ export class WallyReceiver {
       }
       return;
     }
-    if (st.persisting) return;
     this.fed += 1;
     const local = esi - idx * this.meta.k;
 
@@ -1462,21 +1568,37 @@ export class WallyReceiver {
           );
           return;
         }
-        if (this.meta.resumable) {
-          st.persisting = true;
-          this.persistWave(idx, st, bytes).catch(e => this.failReceive(e));
-          return;
-        }
         st.complete = true;
-        this.waveBytes.set(idx, bytes);
+        st.dec.free();
+        st.dec = null;
         this.wavesDone += 1;
+        if (this.meta.resumable) {
+          // Acknowledge decode immediately: durable persistence runs in the
+          // background and only gates the final DONE confirmation, not the
+          // next wave. Losing a wave before it is persisted just means a
+          // resume re-sends it (the sender keeps its checkpoint until DONE).
+          const persistence = this.persistWave(idx, st, bytes);
+          this.persistQueue.add(persistence);
+          persistence.then(
+            () => this.persistQueue.delete(persistence),
+            e => { this.persistQueue.delete(persistence); this.failReceive(e); }
+          );
+        } else {
+          this.waveBytes.set(idx, bytes);
+        }
         this.opts.onLog(
           `wave ${idx + 1}/${this.meta.totalWaves} decoded (${this.wavesDone} waves)`
         );
         // ×3: the return path is lossy and THIS frame is what ends the
         // sender's wave — losing all three costs an entire rescue cycle.
         for (let i = 0; i < 3; i++) this.sendDatagram(encodeWaveDone(idx));
-        if (this.wavesDone === this.meta.totalWaves) this.finishWaved();
+        if (this.wavesDone === this.meta.totalWaves) {
+          if (this.meta.resumable) {
+            this.finishWhenPersisted().catch(e => this.failReceive(e));
+          } else {
+            this.finishWaved();
+          }
+        }
       }
     } catch (e) {
       this.opts.onLog(
@@ -1502,15 +1624,21 @@ export class WallyReceiver {
   async persistWave(idx, st, bytes) {
     if (await hashBytes(bytes) !== st.hash) throw new Error(`Wave ${idx + 1} failed SHA-256 verification`);
     await this.opts.checkpoint.store.saveWave(this.transferId, idx, bytes);
-    st.dec.free();
-    st.dec = null;
-    st.seen = null;
-    st.persisting = false;
-    st.complete = true;
     this.savedWaves.add(idx);
-    this.wavesDone++;
-    for (let i = 0; i < 3; i++) this.sendDatagram(encodeWaveDone(idx));
-    if (this.wavesDone === this.meta.totalWaves) await this.finishCheckpointed();
+  }
+
+  /** Wait for background durable writes, then verify the manifest and send DONE. */
+  async finishWhenPersisted() {
+    while (this.persistQueue.size) {
+      const results = await Promise.allSettled([...this.persistQueue]);
+      const failed = results.find(r => r.status === 'rejected');
+      if (failed) {
+        this.failReceive(failed.reason);
+        return;
+      }
+    }
+    if (this.receiveFailure || this.complete) return;
+    await this.finishCheckpointed();
   }
 
   async finishCheckpointed() {
@@ -1608,7 +1736,7 @@ export class WallyReceiver {
    * healthy path during a collapse on the other one. */
   async sendDatagram(data) {
     if (this.secure) {
-      try { data = await this.secure.seal(data); }
+      try { data = await this.secure.seal(data, { short: Boolean(this.secure.peer) }); }
       catch (e) { this.opts.onLog(`Secure control frame failed: ${e.message}`); return; }
     } else if (data[0] !== FRAME_KEEPALIVE) {
       if (!this.transferId) return;
@@ -1625,6 +1753,10 @@ export class WallyReceiver {
     if (this.progressTimer) clearInterval(this.progressTimer);
     if (this.doneTimer) clearInterval(this.doneTimer);
     if (this.pauseTimer) clearTimeout(this.pauseTimer);
+    // Never drop an in-flight durable wave write on close.
+    if (this.persistQueue?.size) {
+      try { await Promise.allSettled([...this.persistQueue]); } catch {}
+    }
     this.heldWriters = [];
     if (this.decoder) { this.decoder.free(); this.decoder = null; }
     if (this.waves) {

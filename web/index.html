@@ -246,7 +246,7 @@
         const transferId = resumeId || newTransferId();
         const secret = resume?.secret ?? newTransferSecret();
         const secure = await SecureTransfer.create({ id: transferId, secret, role: "sender" });
-        const roomUrl = `${window.location.origin}?room=${encodeURIComponent(roomId)}#wally3.${transferId}.${secret}`;
+        const roomUrl = `${window.location.origin}?room=${encodeURIComponent(roomId)}#wally4.${transferId}.${secret}`;
         roomUrlEl.value = roomUrl;
         showVerificationCode(await transferFingerprint(transferId, secret), "recipient");
 
@@ -335,7 +335,7 @@
     async function joinFromUrl(value) {
       if (!HAS_WEBTRANSPORT) throw new Error("Secure resumable transfers require desktop Chrome with WebTransport");
       const url = new URL(value, window.location.origin);
-      const match = /^#wally3\.([0-9a-f]{32})\.([0-9a-f]{64})$/.exec(url.hash);
+      const match = /^#wally4\.([0-9a-f]{32})\.([0-9a-f]{64})$/.exec(url.hash);
       const id = url.searchParams.get("room");
       if (url.origin !== window.location.origin || !id || !match) throw new Error("Invalid or unsupported secure transfer link");
       guestFileInfoEl.textContent = "";
@@ -444,7 +444,7 @@
     joinUrlInput.addEventListener("input", async () => {
       try {
         const url = new URL(joinUrlInput.value, window.location.origin);
-        const match = /^#wally3\.([0-9a-f]{32})\.([0-9a-f]{64})$/.exec(url.hash);
+        const match = /^#wally4\.([0-9a-f]{32})\.([0-9a-f]{64})$/.exec(url.hash);
         if (url.origin === window.location.origin && url.searchParams.get("room") && match) {
           showVerificationCode(await transferFingerprint(match[1], match[2]), "sender");
         }
@@ -469,7 +469,7 @@
       const urlParams = new URLSearchParams(window.location.search);
       if (urlParams.get("room")) {
         log("Found room ID in URL — ready to join");
-        const match = /^#wally3\.([0-9a-f]{32})\.([0-9a-f]{64})$/.exec(window.location.hash);
+        const match = /^#wally4\.([0-9a-f]{32})\.([0-9a-f]{64})$/.exec(window.location.hash);
         if (match) transferFingerprint(match[1], match[2]).then(code => {
           showVerificationCode(code, "sender");
         }).catch(e => log(`Verification code unavailable: ${e.message}`, "error"));

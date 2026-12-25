@@ -36,7 +36,7 @@ GitHub Actions deploys the VPS relay after both application and relay tests pass
 
 ## Current status and security
 
-The local prototype adds encrypted transport, acknowledged pause, and resumable WebTransport transfers. Completed waves are stored locally and verified before acknowledgement; output is saved progressively. A sender must select the original file again when resuming. Browser storage may be unavailable, evicted, deleted, or run out of space; in such cases recovery cannot be guaranteed. WASM still runs on the main thread.
+The local prototype adds encrypted transport, acknowledged pause, and resumable WebTransport transfers. Completed waves are stored locally and verified before final confirmation; output is saved progressively. Decoding acknowledges a wave immediately and persistence runs in the background, but the final DONE is only sent after every wave is durably stored (`durability: 'strict'`) and the file manifest root is verified. A crash before a wave is persisted simply causes a resume to re-send that wave; the sender keeps its checkpoint until DONE. A sender must select the original file again when resuming. Browser storage may be unavailable, evicted, deleted, or run out of space; in such cases recovery cannot be guaranteed. WASM still runs on the main thread. The share link fragment is `#wally4.<transferId>.<secret>` (secure wire format v3).
 
 The intended first supported platform is desktop Chrome, with a target of files up to 3 GB and recovery after browser or machine restarts. A simulated 3 GiB transfer passed a Chrome restart, streamed save and full manifest verification; its transport and save picker were simulated, so real two-computer validation remains outstanding. The experimental cryptographic protocol has **not** received independent security review.
 
@@ -118,7 +118,7 @@ The public repository is [Dylan245-droid/wally](https://github.com/Dylan245-droi
 
 ## Framing Protocol
 
-The local secure protocol uses a random transfer identifier and a 256-bit secret in the URL fragment. Authenticated datagrams use ephemeral X25519, HKDF-SHA-256 and AES-GCM with fresh epochs and sequence numbers; datagrams are padded to 1200 bytes. META and DONE are retransmitted until acknowledged; pause is acknowledged as well. The local protocol is incompatible with the legacy unencrypted v2 framing. For assumptions and limitations, see [SECURITY-MODEL.md](SECURITY-MODEL.md).
+The local secure protocol (`#wally4.<transferId>.<secret>`) uses a random transfer identifier and a 256-bit secret in the URL fragment. Authenticated datagrams use ephemeral X25519, HKDF-SHA-256 and AES-GCM with fresh epochs and sequence numbers; the AAD authenticates the header. Long headers (89 bytes) carry the transfer id, epochs and public key for presence and META frames; once both peers are known, traffic uses a short header (13 bytes: type, 4-byte epoch tag, 64-bit sequence) with a 16-byte GCM tag. Datagrams are no longer padded to a fixed 1200-byte size: frame lengths are visible on the wire, while content, filename and manifest stay encrypted. META and DONE are retransmitted until acknowledged; pause is acknowledged as well. The local protocol is incompatible with the legacy unencrypted v2 framing and with the `#wally3` secure format. For assumptions and limitations, see [SECURITY-MODEL.md](SECURITY-MODEL.md).
 
 WebTransport datagrams are MTU-limited (~1200 bytes). Fountain symbols can be larger, so each symbol is fragmented:
 
@@ -143,6 +143,17 @@ Historical results from simulated datagram loss, not a current benchmark or a gu
 | 1 MB    | 4 KB   | 10%  | 1.25x    | ✅     |
 | 10 MB   | 8 KB   | 5%   | 1.31x    | ✅     |
 | 10 MB   | 8 KB   | 0%   | 1.00x    | ✅     |
+
+Current simulated benchmarks (25 Dec 2026, Node.js mock transport in `tests/waves.test.mjs`, 12 MiB / 2 waves, not an Internet measurement):
+
+| Scenario | Time | Throughput | Wire overhead (measured sent fragments) |
+|----------|------|------------|------------------------------------------|
+| 0% loss | 11.4 s | 1.05 MiB/s | 1.000x |
+| 1% simulated loss | 12.1 s | 0.99 MiB/s | 1.035x |
+| 2% simulated loss | 12.4 s | 0.97 MiB/s | 1.076x |
+| path B outage | 12.3 s | 0.97 MiB/s | 1.138x |
+
+The pre-fix code needed 84 s (0.14 MiB/s) for the 2% loss case after the pacing loop collapsed to 32 syms/s. The secure, resumable path adds AES-GCM and checkpoints: in a local mock run 12 MiB took 8.5 s without loss (1.41 MiB/s; encrypted wire bytes 1.043x payload) and 9.9 s at 2% loss (1.22 MiB/s; 1.121x). These figures are local simulations; a two-machine Internet run with the fixed pacing is still required (the 1 Dec 2026 real run collapsed after ~10 minutes for reasons that included the pacing bug and line conditions).
 
 ## Related Work
 

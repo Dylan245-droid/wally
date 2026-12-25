@@ -167,6 +167,7 @@ async function runTransfer(size, label, opts = {}) {
   const payload = new Uint8Array(randomBytes(size));
   let result = null;
   const onResult = (r) => (result = r);
+  const started = performance.now();
 
   const roomId = "test-" + label;
   const sender = new WallySender({
@@ -205,6 +206,7 @@ async function runTransfer(size, label, opts = {}) {
   for (let i = 0; i < 400 && !result; i++) {
     await new Promise((r) => setTimeout(r, 25));
   }
+  const elapsedMs = performance.now() - started;
   if (opts.blob) {
     for (let i = 0; i < 200 && !sender.done; i++) await new Promise(r => setTimeout(r, 25));
     assert(sender.done, `${label}: sender receives DONE after injected control loss`);
@@ -228,6 +230,20 @@ async function runTransfer(size, label, opts = {}) {
     Buffer.compare(Buffer.from(result.payload), Buffer.from(payload)) === 0;
   assert(bytesEqual, `${label}: payload is byte-identical after ${result.fed} symbols`);
   assert(result.ok, `${label}: result.ok === true`);
+  result.elapsedMs = elapsedMs;
+  result.senderMetrics = { ...sender.metrics };
+  const mib = size / 1048576;
+  result.throughputMiBs = mib / (elapsedMs / 1000);
+  // Minimum wire fragments for 4096-byte symbols split in 4 (non-secure max
+  // fragment payload is 1170 B): this measures what actually crossed the wire,
+  // unlike r.fed which only counts symbols accepted by decoders.
+  const minSymbols = Math.ceil(size / 4096);
+  const minFragments = minSymbols * Math.ceil(4096 / 1170);
+  result.wireOverhead = sender.metrics.fragmentsSent / minFragments;
+  console.log(
+    `__METRICS__ ${label}: elapsed=${(elapsedMs / 1000).toFixed(1)}s throughput=${result.throughputMiBs.toFixed(2)} MiB/s ` +
+    `wire=${result.wireOverhead.toFixed(3)}x (fragments=${sender.metrics.fragmentsSent}/${minFragments})`
+  );
   return result;
 }
 
@@ -236,6 +252,8 @@ if (process.env.WALLY_TEST_SCENARIO !== "multipath") {
 const r1 = await runTransfer(12 * 1024 * 1024, "waves-12MB", { blob: true });
 assert(r1.meta.mode === "waves", "waves-12MB: meta.mode === 'waves'");
 assert(droppedControl.get(FRAME_META_ACK) === 2 && droppedControl.get(FRAME_DONE) === 2, "control loss was injected on both paths");
+assert(r1.throughputMiBs > 0.6, `waves-12MB: throughput ${r1.throughputMiBs.toFixed(2)} MiB/s > 0.6 MiB/s`);
+assert(r1.wireOverhead < 1.05, `waves-12MB: wire overhead ${r1.wireOverhead.toFixed(3)}x < 1.05x`);
 
 // --- Test 2: waved mode grazing the threshold (9 MB → 2 waves) ---
 const r2 = await runTransfer(9 * 1024 * 1024, "waves-9MB");
@@ -249,6 +267,11 @@ assert(r3.meta.mode === undefined, "single-3MB: legacy path (no mode field)");
 // Exercises the rescue path: random esi < k re-emissions until each wave acks.
 const r4 = await runTransfer(12 * 1024 * 1024, "waves-loss2pct", { loss: 0.02 });
 assert(r4.meta.mode === "waves", "waves-loss2pct: meta.mode === 'waves'");
+// Regression guard: the old AIMD collapsed to 32 syms/s (~0.14 MiB/s, 84 s for
+// this file) after 2 % loss. Healthy pacing keeps it near the pump rate.
+assert(r4.elapsedMs < 35000, `waves-loss2pct: completed in ${(r4.elapsedMs / 1000).toFixed(1)}s < 35s`);
+assert(r4.throughputMiBs > 0.35, `waves-loss2pct: throughput ${r4.throughputMiBs.toFixed(2)} MiB/s > 0.35 MiB/s`);
+assert(r4.wireOverhead < 1.25, `waves-loss2pct: wire overhead ${r4.wireOverhead.toFixed(3)}x < 1.25x`);
 
 // --- Test 5: bitmap rescue (12 MB, 2 waves, 1 % loss) ---
 // The receiver streams WAVEBITMAP (seen-bits, every 500 ms); the sender
@@ -263,6 +286,9 @@ console.log(
   `bitmap overhead: ${oh5.toFixed(3)}x (fed=${r5.fed}, totalK=${totalK5}, dropped=${r5.dropped})`
 );
 assert(oh5 < 1.5, `waves-bitmap: overhead ${oh5.toFixed(3)}x < 1.5x (holes-only rescue)`);
+assert(r5.elapsedMs < 35000, `waves-bitmap: completed in ${(r5.elapsedMs / 1000).toFixed(1)}s < 35s`);
+assert(r5.throughputMiBs > 0.35, `waves-bitmap: throughput ${r5.throughputMiBs.toFixed(2)} MiB/s > 0.35 MiB/s`);
+assert(r5.wireOverhead < 1.25, `waves-bitmap: wire overhead ${r5.wireOverhead.toFixed(3)}x < 1.25x`);
 }
 
 // --- Test 6: multi-relay — path B dies mid-transfer ---

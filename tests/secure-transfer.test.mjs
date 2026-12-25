@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { SecureTransfer, newTransferSecret, transferFingerprint, SECURE_FRAME_MAX } from '../shared/secure-transfer.js';
+import { SecureTransfer, newTransferSecret, transferFingerprint, SECURE_FRAME_MAX, SECURE_DATAGRAM_SIZE } from '../shared/secure-transfer.js';
 import { newTransferId, FRAME_KEEPALIVE } from '../shared/frames.js';
 
 const id = newTransferId();
@@ -7,13 +7,13 @@ const secret = newTransferSecret();
 const sender = await SecureTransfer.create({ id, secret, role: 'sender' });
 const receiver = await SecureTransfer.create({ id, secret, role: 'receiver' });
 const presence = await receiver.seal(new Uint8Array([FRAME_KEEPALIVE]));
-assert.equal(presence.length, 1200);
+assert.ok(presence.length < SECURE_DATAGRAM_SIZE, 'presence frame is compact and unpadded');
 const hello = await sender.open(presence);
 assert.ok(hello);
 sender.adoptPeer(hello.epoch, hello.publicKey);
 const payload = new TextEncoder().encode('confidential metadata');
 const first = await sender.seal(payload);
-assert.equal(first.length, 1200);
+assert.ok(first.length <= SECURE_DATAGRAM_SIZE, 'long frame fits within the datagram budget');
 assert.equal(Buffer.from(first).includes(Buffer.from(payload)), false, 'wire must not contain plaintext');
 const opened = await receiver.open(first);
 assert.deepEqual(opened.frame, payload);
@@ -39,10 +39,32 @@ const tagOriginal = await sender.seal(payload);
 const changedTag = tagOriginal.slice(); changedTag[changedTag.length - 1] ^= 1;
 assert.equal(await receiver.open(changedTag), null, 'modified authentication tag must be rejected');
 assert.deepEqual((await receiver.open(tagOriginal)).frame, payload, 'a rejected tag must not consume the sequence');
-assert.equal((await sender.seal(new Uint8Array([1]))).length, (await sender.seal(new Uint8Array(SECURE_FRAME_MAX))).length,
-  'wire size must not reveal plaintext frame length');
+const small = await sender.seal(new Uint8Array([1]));
+const large = await sender.seal(new Uint8Array(SECURE_FRAME_MAX));
+assert.ok(large.length <= SECURE_DATAGRAM_SIZE, 'largest secure frame fits the datagram budget');
+assert.ok(small.length < large.length, 'v3 datagrams are not padded');
 await assert.rejects(() => sender.seal(new Uint8Array(SECURE_FRAME_MAX + 1)), /size/);
 assert.equal(await transferFingerprint(id, secret), await transferFingerprint(id, secret));
+
+// ---- Short header (13 B) once both peers are known ----
+const shortFrame = await sender.seal(payload, { short: true });
+assert.ok(shortFrame.length < first.length, 'short header is smaller than long header');
+assert.equal(shortFrame.length, 13 + 16 + 2 + payload.length, 'short frame carries no padding');
+const shortOpened = await receiver.open(shortFrame);
+assert.deepEqual(shortOpened.frame, payload, 'short frame decrypts');
+assert.deepEqual(shortOpened.epoch, sender.epoch, 'short frame reports the adopted sender epoch');
+assert.deepEqual(shortOpened.publicKey, sender.publicKey, 'short frame reports the adopted sender key');
+assert.equal(await receiver.open(shortFrame), null, 'short frame replay must be rejected');
+const shortTampered = (await sender.seal(payload, { short: true })).slice();
+shortTampered[7] ^= 1;
+assert.equal(await receiver.open(shortTampered), null, 'short header is authenticated as AAD');
+const noPeer = await SecureTransfer.create({ id, secret, role: 'receiver' });
+await assert.rejects(() => noPeer.seal(payload, { short: true }), /peer is not ready/);
+assert.equal(await noPeer.open(shortFrame), null, 'short frame is rejected before adopting a peer');
+const otherSecretShort = await SecureTransfer.create({ id, secret: newTransferSecret(), role: 'receiver' });
+otherSecretShort.adoptPeer(sender.epoch, sender.publicKey);
+assert.equal(await otherSecretShort.open(await sender.seal(payload, { short: true })), null,
+  'short frame still requires the link secret');
 
 // A packet addressed to the previous browser epoch is invalid after restart.
 const restarted = await SecureTransfer.create({ id, secret, role: 'receiver' });
@@ -51,7 +73,11 @@ assert.equal(await restarted.open(stale), null, 'previous receiver epoch must no
 const freshPresence = await restarted.seal(new Uint8Array([FRAME_KEEPALIVE]));
 const newPeer = await sender.open(freshPresence);
 sender.adoptPeer(newPeer.epoch, newPeer.publicKey);
-assert.deepEqual((await restarted.open(await sender.seal(payload))).frame, payload);
+const longOpened = await restarted.open(await sender.seal(payload));
+assert.deepEqual(longOpened.frame, payload);
+restarted.adoptPeer(longOpened.epoch, longOpened.publicKey);
+const freshOpened = await restarted.open(await sender.seal(payload, { short: true }));
+assert.deepEqual(freshOpened.frame, payload, 'short frames follow the re-adopted receiver epoch');
 const concurrent = await Promise.all(Array.from({ length: 64 }, () => sender.seal(payload)));
 assert.equal(new Set(concurrent.map(frame => Buffer.from(frame).toString('hex'))).size, 64, 'concurrent seals must be unique');
 for (const frame of concurrent.reverse()) assert.deepEqual((await restarted.open(frame)).frame, payload);

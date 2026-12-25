@@ -41,8 +41,8 @@ class FakeTransport {
       writable: { getWriter: () => ({
         write: async data => {
           if (secureMode) {
-            assert.equal(data.length, 1200, 'secure datagrams must have constant length');
-            assert.ok(data[0] === 0x0f || data[0] === 0x10, 'unencrypted datagram on secure path');
+            assert.ok(data.length <= 1200, 'secure datagrams fit the datagram budget');
+            assert.ok(data[0] === 0x0f || data[0] === 0x10 || data[0] === 0x11, 'unencrypted datagram on secure path');
             assert.equal(Buffer.from(data).includes(Buffer.from('resume.bin')), false, 'filename leaked into datagram');
           }
           const type = decodeTransfer(data)?.frame[0];
@@ -241,6 +241,60 @@ try {
   } finally { await restarted.close(); }
   console.log('Lost final confirmation recovered after sender restart');
 } finally { dropDone = false; await receiver4.close(); await sender4.close(); await read4; }
+
+// Decode must not wait for durable persistence; only final DONE does.
+pairs.clear();
+const slowSenderStore = new MemoryStore();
+const slowReceiverStore = new MemoryStore();
+let releaseSaves;
+const saveGate = new Promise(resolve => { releaseSaves = resolve; });
+let saveStartedResolve;
+const firstSaveStarted = new Promise(resolve => { saveStartedResolve = resolve; });
+let slowSaveCalls = 0;
+slowReceiverStore.saveWave = async (id, idx, bytes) => {
+  slowSaveCalls += 1;
+  if (slowSaveCalls === 1) saveStartedResolve();
+  await saveGate;
+  await MemoryStore.prototype.saveWave.call(slowReceiverStore, id, idx, bytes);
+};
+const room6 = 'slow-persist';
+const id6 = secureMode ? newTransferId() : undefined;
+let result6 = null;
+let wave1Progress = false;
+const sender6 = new WallySender({ filename: 'resume.bin', secure: await channel('sender', id6),
+  checkpoint: { store: slowSenderStore, roomId: room6, ...(secureMode ? { transferId: id6, resume: false } : {}) },
+  onProgress: p => { if (p.wave >= 1) wave1Progress = true; } });
+const receiver6 = new WallyReceiver({ secure: await channel('receiver', id6),
+  checkpoint: { store: slowReceiverStore, roomId: room6 }, onResult: r => { result6 = r; } });
+await sender6.connect('https://fake', room6);
+await receiver6.connect('https://fake', room6);
+const read6 = receiver6.receiveLoop().catch(e => e);
+const sending6 = sender6.sendPayload(file);
+let closeSaves = false;
+const slowWatchdog = setTimeout(() => { closeSaves = true; releaseSaves(); sender6.cancel(); }, 30000);
+try {
+  await Promise.race([
+    firstSaveStarted,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('first wave never reached persistence')), 20000)),
+  ]);
+  for (let i = 0; i < 400 && !wave1Progress; i++) await new Promise(r => setTimeout(r, 25));
+  assert.equal(wave1Progress, true, 'sender must advance to the next wave before the first wave is durably stored');
+  assert.equal(result6, null, 'receiver must not confirm completion before durability');
+  releaseSaves();
+  const outcome = await sending6;
+  assert.equal(outcome.confirmed, true, 'sender must receive confirmation after durable save completes');
+  for (let i = 0; i < 200 && !result6; i++) await new Promise(r => setTimeout(r, 25));
+  assert.ok(result6?.saveTo, 'receiver must deliver the completed result');
+  assert.deepEqual(await slowReceiverStore.listWaves(sender6.transferId), [0, 1], 'both waves must be durable before completion');
+  const slowParts = [];
+  await result6.saveTo({ createWritable: async () => ({ write: async b => slowParts.push(Buffer.from(b)), close: async () => {}, abort: async () => {} }) });
+  assert.deepEqual(Buffer.concat(slowParts), original, 'slow-persistence output differs');
+  console.log('Decode acknowledged before durability; completion waited for storage');
+} finally {
+  clearTimeout(slowWatchdog);
+  if (!closeSaves) releaseSaves();
+  await receiver6.close(); await sender6.close(); await read6;
+}
 
 // A failed durable write must stop the receiver and never confirm completion.
 pairs.clear();
