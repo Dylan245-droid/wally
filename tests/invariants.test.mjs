@@ -30,6 +30,13 @@ floorSender.sent = 128;
 floorSender.lastProgress = { fed: 0, frag: 0, sent: 0, t: performance.now() - 1000 };
 floorSender.onReceiverProgress({ fed: 10, frag: 400 }); // 90 % waste
 assert.equal(floorSender.rate, 128, 'severe waste respects the 0.5 MiB/s pacing floor');
+const throttledSender = new WallySender();
+throttledSender.rate = 128;
+throttledSender.rateAcc = 0;
+throttledSender.pumpClock = performance.now() - 1000;
+await throttledSender.acquireSlot();
+assert.ok(throttledSender.rateAcc >= 64, 'a timer-throttled wake-up keeps its accumulated burst credits');
+assert.ok(throttledSender.rateAcc <= 128, 'burst credits remain bounded');
 const bytes = new Uint8Array(8192).map((_, i) => i % 251);
 const encoder = new Fountain(bytes, 4096);
 const meta = { filename: 'test.bin', payloadLength: encoder.payloadLen(), symbolSize: encoder.symbolSize(),

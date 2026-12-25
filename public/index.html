@@ -21,6 +21,7 @@
 <body>
   <header class="topbar"><a class="brand" href="/" aria-label="Wally, accueil"><span class="brand-mark" aria-hidden="true">w</span>wally<span style="color:#80a783">.</span></a><div class="top-note"><span class="dot"></span> Transfert de fichiers · Chrome sur ordinateur</div></header>
   <main>
+  <p id="visibility-warning" class="hint warning hidden" role="status" style="margin:0 0 16px;font-weight:600">⚠️ Onglet en arrière-plan : Chrome peut réduire le débit. Gardez cette fenêtre visible pour un transfert rapide.</p>
     <section class="intro"><div><div class="eyebrow">Un lien, et c’est parti</div><h1>Vos fichiers vont<br><em>plus loin, ensemble.</em></h1><p>Envoyez un fichier, partagez le lien et reprenez votre transfert si la connexion s’interrompt.</p></div><div class="intro-aside">Pensé pour les fichiers jusqu’à 3 Go.<br>Gardez cette page ouverte pendant le transfert.</div></section>
     <div class="layout">
       <div class="stack">
@@ -176,6 +177,14 @@
       logEl.appendChild(line);
       logEl.scrollTop = logEl.scrollHeight;
     }
+
+    const visibilityWarningEl = document.getElementById("visibility-warning");
+    function updateVisibilityWarning() {
+      visibilityWarningEl.classList.toggle("hidden", !document.hidden);
+      if (document.hidden) log("Onglet en arrière-plan : Chrome peut réduire le débit. Gardez cette fenêtre visible.", "warning");
+    }
+    document.addEventListener("visibilitychange", updateVisibilityWarning);
+    updateVisibilityWarning();
 
     function showVerificationCode(code, role) {
       if (shownVerificationCode !== code) verifyCode.checked = false;

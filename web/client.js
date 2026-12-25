@@ -908,7 +908,12 @@ export class WallySender {
       if (this.rateAcc >= 1) break;
       await sleep(Math.max(1, Math.min(50, (1 - this.rateAcc) * need)));
     }
-    this.rateAcc = Math.min(this.rateAcc - 1, 4);
+    // Hidden/minimized tabs get timer callbacks clamped to ~1 s, so many
+    // tokens accumulate during one wake-up. Retain a bounded burst (up to
+    // ~0.5 MiB of symbols) instead of discarding the credits at 4: this keeps
+    // background transfers progressing instead of collapsing to ~0.03 MiB/s.
+    const maxBurst = Math.max(4, Math.min(128, Math.ceil(this.rate)));
+    this.rateAcc = Math.min(this.rateAcc - 1, maxBurst);
   }
 
   /** Fragments a symbol into datagrams and sends each with pacing. */
